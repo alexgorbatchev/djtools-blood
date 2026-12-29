@@ -15,4 +15,31 @@ Read and write DJ collection data in Blood. The baselines are [Go DJTools v0.4.0
 
 Use Blood 0.0.25. Engine database operations require SQLite CLI 3.53.4 or a compatible build with `-noinit`, `-ifexists`, `-nofollow` and `-safe`, plus the POSIX `link` utility for publication. Set the options' `sqlite` path if needed. Serato audio metadata requires FFprobe. Run `just setup` followed by `just check`. Tests use synthetic SQLite databases, XML, crate and marker records and generated silent WAV. The native source coverage percentage is unmeasured. See [the compatibility inventory](COMPATIBILITY.md).
 
+## Installation
+
+The following `package.blood` pins the revision verified by a standalone consumer using all three collection imports. Merge the dependency and grants into your own manifest.
+
+```blood
+Package {
+    name: "djtools_consumer"
+    toolchain: "0.0.25"
+    caps: [.Fs, .Process, .Random, .Env, .Clock]
+    deps: [
+        Dep { name: "djtools", source: .Git {
+            url: "https://github.com/alexgorbatchev/djtools-blood.git",
+            rev: "a7818cd322ec22ef3014ced9858bde33244d1458",
+        }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
+    ]
+    grants: [
+        Grant { via: ["djtools", "engine_library"], caps: [.Fs, .Process, .Random, .Env, .Clock] },
+        Grant { via: ["djtools", "audio_metadata"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Grant { via: ["djtools", "audio_metadata", "cli_deps"], caps: [.Fs, .Env, .Process] },
+        Grant { via: ["djtools", "audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Grant { via: ["djtools", "audio_metadata", "chromaprint", "audio"], caps: [.Fs] },
+    ]
+}
+```
+
+Generate `package.lock` with `blood pkg lock`, then run `blood --frozen pkg fetch` and `blood --frozen check`. This revision pins [Engine Library](https://github.com/alexgorbatchev/engine-library-blood/tree/7768d42968abb3131661845c77e025e2c3f51c91) and shares the [same Audio Metadata revision](https://github.com/alexgorbatchev/audio-metadata-blood/tree/498c2796b3be6590ec7f1fde16648a5d554c3db4) with it.
+
 [MIT](LICENSE).
