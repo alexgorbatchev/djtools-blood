@@ -1,0 +1,260 @@
+namespace djtools
+
+@derive(std.Json)
+pub struct Song {
+    pub id: i64
+    pub title: str = ""
+    pub artist: str = ""
+    pub composer: str = ""
+    pub album: str = ""
+    pub grouping: str = ""
+    pub genre: str = ""
+    pub file_type: str = ""
+    pub size: u64 = 0
+    pub length: f64 = 0.0
+    pub track_number: u32 = 0
+    pub disc_number: u32 = 0
+    pub year: Option<u32> = .None
+    pub bpm: Option<f64> = .None
+    pub bpm_analyzed: Option<f64> = .None
+    pub date_modified: Option<str> = .None
+    pub date_added: Option<str> = .None
+    pub date_created: Option<str> = .None
+    pub bitrate: u32 = 0
+    pub sample_rate: Option<f64> = .None
+    pub comment: str = ""
+    pub play_count: u64 = 0
+    pub rating: u8 = 0
+    pub path: str = ""
+    pub remixer: str = ""
+    pub key: Option<i64> = .None
+    pub label: str = ""
+    pub mix: str = ""
+    pub color: Option<str> = .None
+    pub cue: Option<f64> = .None
+    pub grid: Vec<TempoMarker> = []
+    pub cues: Vec<HotCue> = []
+    pub loops: Vec<Loop> = []
+    pub memory_cues: Vec<HotCue> = []
+    pub memory_loops: Vec<Loop> = []
+    pub corrupt: bool = false
+    pub is_analyzed: bool = false
+    pub is_beat_grid_locked: bool = false
+    pub origin_database_uuid: Option<str> = .None
+    pub origin_track_id: Option<i64> = .None
+    pub album_art_id: Option<i64> = .None
+    pub native_performance: Option<EnginePerformance> = .None
+}
+
+@derive(std.Json)
+pub struct EnginePerformance {
+    pub beat_hex: Option<str>
+    pub cues_hex: Option<str>
+    pub loops_hex: Option<str>
+    pub track_hex: Option<str>
+    pub overview_hex: Option<str>
+    pub active_on_load_loops: Option<i64>
+    pub third_party_source_id: Option<i64>
+}
+
+@derive(std.Json)
+pub struct Playlist {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub songs: Vec<i64> = []
+    pub children: Vec<Playlist> = []
+}
+
+@derive(std.Json)
+pub struct Artwork {
+    pub id: i64
+    pub hash: Option<str>
+    pub data_hex: Option<str>
+}
+
+@derive(std.Json)
+pub struct Library {
+    pub database_uuid: Option<str> = .None
+    pub schema_version: Option<str> = .None
+    pub songs: Vec<Song> = []
+    pub playlists: Vec<Playlist> = []
+    pub artwork: Vec<Artwork> = []
+}
+
+pub fn Library.validate(library: Library) fails { Error } {
+    let track_ids = Set<i64>.new()
+    let playlist_ids = Set<i64>.new()
+    let art_ids = Set<i64>.new()
+    for art in library.artwork {
+        if art.id <= 0 || art_ids.contains(art.id) { fail invalid("duplicate or invalid artwork ID") }
+        art_ids.insert(art.id)
+        if art.data_hex is .Some(hex) { let _ = decode_hex(hex)? }
+    }
+    for song in library.songs {
+        if song.id <= 0 || track_ids.contains(song.id) { fail invalid("duplicate or invalid track ID") }
+        track_ids.insert(song.id)
+        validate_song(song)?
+        if song.album_art_id is .Some(id) && id != 0 && !art_ids.contains(id) {
+            fail invalid("track artwork reference is missing")
+        }
+    }
+    validate_playlists(library.playlists[..], track_ids, mut playlist_ids, 0)?
+}
+
+priv fn validate_song(song: Song) fails { Error } {
+    if !song.length.is_finite() || song.length < 0.0 { fail invalid("invalid duration") }
+    if song.key is .Some(key) && (key < 0 || key > KEY_MAX) { fail invalid("invalid track key") }
+    for bpm in [song.bpm, song.bpm_analyzed] {
+        if bpm is .Some(value) && (!value.is_finite() || value < 0.0) { fail invalid("invalid track tempo") }
+    }
+    if song.cue is .Some(main) && (!main.is_finite() || main < 0.0) { fail invalid("invalid main cue") }
+    let last: Option<f64> = .None
+    for mark in song.grid {
+        if !mark.start.is_finite() || (last is .Some(previous) && mark.start <= previous) ||
+            !mark.bpm.is_finite() || mark.bpm <= 0.0 || mark.beat < 0 || mark.beat >= 4 {
+            fail invalid("invalid tempo marker")
+        }
+        last = .Some(mark.start)
+    }
+    validate_cues(song.cues[..], false)?
+    validate_loops(song.loops[..], false)?
+    validate_cues(song.memory_cues[..], true)?
+    validate_loops(song.memory_loops[..], true)?
+}
+
+priv fn validate_cues(cues: [HotCue], memory: bool) fails { Error } {
+    let slots = Set<i64>.new()
+    for cue in cues {
+        if !cue.offset.is_finite() || cue.offset < 0.0 ||
+            (!memory && (cue.position <= 0 || slots.contains(cue.position))) { fail invalid("invalid cue or duplicate slot") }
+        validate_color(cue.color)?
+        slots.insert(cue.position)
+    }
+}
+
+priv fn validate_loops(loops: [Loop], memory: bool) fails { Error } {
+    let slots = Set<i64>.new()
+    for item in loops {
+        if !item.start.is_finite() || !item.end.is_finite() || item.start < 0.0 || item.end <= item.start ||
+            (!memory && (item.position <= 0 || slots.contains(item.position))) { fail invalid("invalid loop or duplicate slot") }
+        validate_color(item.color)?
+        slots.insert(item.position)
+    }
+}
+
+priv fn validate_color(color: str) fails { Error } {
+    if !color.is_empty() {
+        let output = std.bytes.Bytes.new()
+        write_color(mut output, color)?
+    }
+}
+
+priv fn decode_hex(value: str) -> Vec<u8> fails { Error } {
+    try { std.enc.hex_decode_vec(value)? } catch { _ => fail invalid("invalid hexadecimal data") }
+}
+
+priv fn validate_playlists(playlists: [Playlist], tracks: Set<i64>, mut seen: Set<i64>, depth: u64) fails { Error } {
+    if depth > 128 { fail invalid("playlist nesting exceeds 128 levels") }
+    for playlist in playlists {
+        if playlist.id < 0 || (playlist.id > 0 && seen.contains(playlist.id)) {
+            fail invalid("duplicate or invalid playlist ID")
+        }
+        if playlist.id > 0 { seen.insert(playlist.id) }
+        for id in playlist.songs {
+            if !tracks.contains(id) { fail invalid("playlist references an unknown track") }
+        }
+        validate_playlists(playlist.children[..], tracks, mut seen, depth + 1)?
+    }
+}
+
+pub fn Library.song_by_id(library: Library, id: i64) -> Option<Song> {
+    for song in library.songs { if song.id == id { return .Some(song.clone()) } }
+    .None
+}
+
+pub fn Library.song_by_path(library: Library, path: str) -> Option<Song> {
+    for song in library.songs { if song.path == path { return .Some(song.clone()) } }
+    .None
+}
+
+pub fn Library.song_by_title(library: Library, title: str) -> Option<Song> {
+    let folded = std.text.lower(title)
+    for song in library.songs { if std.text.lower(song.title) == folded { return .Some(song.clone()) } }
+    .None
+}
+
+pub fn Library.playlist_by_id(library: Library, id: i64) -> Option<Playlist> {
+    find_playlist(library.playlists[..], |playlist| playlist.id == id)
+}
+
+pub fn Library.playlist_by_name(library: Library, name: str) -> Option<Playlist> {
+    find_playlist(library.playlists[..], |playlist| playlist.name == name)
+}
+
+priv fn find_playlist(playlists: [Playlist], predicate: |Playlist| -> bool) -> Option<Playlist> from { predicate } {
+    for item in playlists {
+        if predicate(item) { return .Some(item.clone()) }
+        if find_playlist(item.children[..], predicate) is .Some(found) { return .Some(move found) }
+    }
+    .None
+}
+
+pub fn Library.add_song(mut library: Library, song: Song) fails { Error } {
+    if song.id <= 0 || library.song_by_id(song.id).is_some() { fail invalid("track ID is invalid or already exists") }
+    validate_song(song)?
+    if song.album_art_id is .Some(id) && id != 0 {
+        let found = for art in library.artwork { if art.id == id { break true } } else { false }
+        if !found { fail invalid("track artwork reference is missing") }
+    }
+    library.songs.push(song.clone())
+}
+
+pub fn Library.remove_song(mut library: Library, id: i64) -> bool {
+    for index in 0..library.songs.len() {
+        if library.songs[index].id == id {
+            let _ = try { library.songs.remove(index)? } catch { std.NotFound => return false }
+            remove_references(mut library.playlists, id)
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_references(mut playlists: Vec<Playlist>, id: i64) {
+    for index in 0..playlists.len() {
+        let item = playlists[index].clone()
+        item.songs.retain(|candidate| candidate != id)
+        remove_references(mut item.children, id)
+        playlists[index] = move item
+    }
+}
+
+pub fn Library.remove_corrupt(mut library: Library) -> u64 {
+    let ids: Vec<i64> = []
+    for item in library.songs { if item.corrupt { ids.push(item.id) } }
+    for id in ids { let _ = library.remove_song(id) }
+    ids.len()
+}
+
+pub fn Library.to_json(library: Library) -> str fails { Error } {
+    library.validate()?
+    std.json.encode(library)
+}
+
+pub fn library_from_json(source: str) -> Library fails { Error, std.json.Bad } {
+    let library = std.json.decode<Library>(source)?
+    library.validate()?
+    move library
+}
+
+pub fn load_library(path: str) -> Library
+    needs { std.sys.Fs } fails { Error, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 268435456)?
+    library_from_json(raw.to_str()?)?
+}
+
+pub fn Library.save(library: Library, path: str)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data = std.bytes.of_str(library.to_json()?)
+    std.sys.Fs.write_atomic(path, data[..])?
+}

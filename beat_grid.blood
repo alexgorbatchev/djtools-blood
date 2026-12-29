@@ -1,0 +1,203 @@
+namespace djtools
+
+@derive(std.Show)
+pub enum Error { Invalid { message: str } }
+
+priv fn invalid(message: str) -> Error { Error.Invalid { message: message.clone() } }
+
+@derive(Copy, std.Json)
+pub struct BeatAnchor { pub sample: f64, pub beat: i64, pub beats_until_next: u32 }
+
+pub struct BeatData {
+    pub sample_rate: f64
+    pub sample_limit: f64
+    pub is_set: bool
+    pub default_grid: Vec<BeatAnchor>
+    pub adjusted_grid: Vec<BeatAnchor>
+    pub source: i8
+    pub reference_sample: f64
+}
+
+@derive(Copy, std.Json)
+pub struct TempoMarker { pub start: f64, pub bpm: f64, pub beat: i64 }
+
+pub fn q_compress(payload: [u8]) -> Vec<u8> fails { Error } {
+    if payload.len > 134217728 { fail invalid("Qt payload exceeds limit") }
+    let result = std.bytes.Bytes.new()
+    result.push_u32_be(payload.len.to_u32())
+    let compressed = std.compress.deflate.deflate_zlib(payload)
+    result.push_bytes(compressed[..])
+    std.bytes.Bytes.into_vec(move result)
+}
+
+pub fn q_uncompress(blob: [u8]) -> Vec<u8> fails { Error } {
+    if blob.len < 5 { fail invalid("missing Qt payload") }
+    let expected = std.bytes.load_u32_be(blob, 0).to_u64()
+    if expected > 134217728 { fail invalid("Qt payload exceeds limit") }
+    let raw = inflate_qt(blob, expected + 1)?
+    if raw.len() != expected { fail invalid("Qt payload size disagrees with header") }
+    move raw
+}
+
+priv fn inflate_qt(blob: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    if blob.len < 5 { fail invalid("missing Qt payload") }
+    try { std.compress.deflate.inflate_zlib(blob[4..],
+        std.compress.deflate.Options { max_out })? }
+    catch { _ => fail invalid("invalid or oversized Qt zlib stream") }
+}
+
+pub fn validate_beat_anchors(anchors: [BeatAnchor]) fails { Error } {
+    if anchors.len < 2 || anchors.len > 65536 { fail invalid("invalid beat anchor count") }
+    for anchor in anchors {
+        if !anchor.sample.is_finite() || anchor.beat <= -9007199254740992 || anchor.beat >= 9007199254740992 {
+            fail invalid("beat anchor out of range")
+        }
+    }
+    for i in 0..(anchors.len - 1) {
+        let anchor = anchors[i]
+        let next = anchors[i + 1]
+        if next.sample <= anchor.sample || anchor.beats_until_next == 0 ||
+            next.beat - anchor.beat != anchor.beats_until_next.to_i64() {
+            fail invalid("inconsistent beat segment")
+        }
+    }
+    if anchors[anchors.len - 1].beats_until_next != 0 { fail invalid("final anchor must count zero beats") }
+}
+
+pub fn new_beat_data(sample_rate: f64, sample_limit: f64, anchors: [BeatAnchor]) -> BeatData fails { Error } {
+    validate_extent(sample_rate, sample_limit)?
+    validate_beat_anchors(anchors)?
+    BeatData { sample_rate, sample_limit, is_set: true, default_grid: anchors.to_vec(),
+        adjusted_grid: anchors.to_vec(), source: 2, reference_sample: 0.0 }
+}
+
+priv fn validate_extent(rate: f64, limit: f64) fails { Error } {
+    if !rate.is_finite() || rate <= 0.0 || !limit.is_finite() || limit < 0.0 {
+        fail invalid("invalid sample rate or limit")
+    }
+}
+
+priv fn read_anchors(raw: [u8], mut at: u64) -> Vec<BeatAnchor> fails { Error } {
+    if raw.len - at < 8 { fail invalid("missing beat anchor vector") }
+    let count = std.bytes.load_u64_be(raw, at)
+    at += 8
+    if count > 65536 || count > (raw.len - at) / 24 { fail invalid("invalid beat anchor count") }
+    let anchors: Vec<BeatAnchor> = []
+    for _ in 0..count {
+        anchors.push(BeatAnchor {
+            sample: std.f64.from_bits(std.bytes.load_u64_le(raw, at)),
+            beat: std.bytes.load_i64_le(raw, at + 8),
+            beats_until_next: std.bytes.load_u32_le(raw, at + 16),
+        })
+        at += 24
+    }
+    move anchors
+}
+
+pub fn decode_beat_data(blob: [u8]) -> BeatData fails { Error } {
+    let data = inflate_qt(blob, 8388608)?
+    let raw = data[..]
+    if raw.len < 17 { fail invalid("missing beat header") }
+    let sample_rate = std.f64.from_bits(std.bytes.load_u64_be(raw, 0))
+    if !sample_rate.is_finite() || sample_rate <= 0.0 { fail invalid("invalid beat sample rate") }
+    let at: u64 = 17
+    let default_grid = read_anchors(raw, mut at)?
+    let adjusted_grid = read_anchors(raw, mut at)?
+    let source = if raw.len > at { raw[at].to_i8() } else { 0i8 }
+    let reference_sample = if raw.len - at >= 9 { std.f64.from_bits(std.bytes.load_u64_be(raw, at + 1)) } else { 0.0 }
+    BeatData { sample_rate, sample_limit: std.f64.from_bits(std.bytes.load_u64_be(raw, 8)),
+        is_set: raw[16] != 0, default_grid: move default_grid, adjusted_grid: move adjusted_grid, source, reference_sample }
+}
+
+priv fn write_anchors(mut raw: std.bytes.Bytes, anchors: [BeatAnchor]) {
+    raw.push_u64_be(anchors.len)
+    for anchor in anchors {
+        raw.push_u64_le(anchor.sample.to_bits())
+        raw.push_u64_le(anchor.beat.to_u64())
+        raw.push_u32_le(anchor.beats_until_next)
+        raw.push_u32_le(0)
+    }
+}
+
+priv fn encode_beat_payload(data: BeatData) -> Vec<u8> fails { Error } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(data.sample_rate.to_bits())
+    raw.push_u64_be(data.sample_limit.to_bits())
+    raw.push_byte(if data.is_set { 1 } else { 0 })
+    write_anchors(mut raw, data.default_grid[..])
+    write_anchors(mut raw, data.adjusted_grid[..])
+    raw.push_byte(data.source.to_u8())
+    raw.push_u64_be(data.reference_sample.to_bits())
+    q_compress(raw.view_of())?
+}
+
+pub fn encode_beat_data(data: BeatData) -> Vec<u8> fails { Error } {
+    validate_extent(data.sample_rate, data.sample_limit)?
+    if !data.reference_sample.is_finite() { fail invalid("invalid beat reference sample") }
+    validate_beat_anchors(data.default_grid[..])?
+    validate_beat_anchors(data.adjusted_grid[..])?
+    encode_beat_payload(data)?
+}
+
+pub fn encode_unset_beat_data(sample_rate: f64, sample_limit: f64) -> Vec<u8> fails { Error } {
+    validate_extent(sample_rate, sample_limit)?
+    encode_beat_payload(BeatData { sample_rate, sample_limit, is_set: false,
+        default_grid: [], adjusted_grid: [], source: 0, reference_sample: 0.0 })?
+}
+
+pub fn beat_grid_bpm(sample_rate: f64, anchors: [BeatAnchor]) -> f64 {
+    if anchors.len < 2 || sample_rate <= 0.0 { return 0.0 }
+    let first = anchors[0]
+    let last = anchors[anchors.len - 1]
+    let span = last.sample - first.sample
+    if span <= 0.0 { return 0.0 }
+    (last.beat.to_f64() - first.beat.to_f64()) / span * sample_rate * 60.0
+}
+
+priv fn aligned_beats(beat: i64, exact: f64, target: i64) -> f64 {
+    let start = if exact < 4.0 { 1 } else { exact.floor().to_i64() - 3 }
+    let end = exact.ceil().to_i64() + 4
+    let best = 0.0
+    let distance = 9.0
+    for count in start..end {
+        let delta = (count.to_f64() - exact).abs()
+        if (beat + count) % 4 == target && delta < distance {
+            best = count.to_f64()
+            distance = delta
+        }
+    }
+    best
+}
+
+pub fn encode_tempo_grid(sample_rate: f64, sample_limit: f64, markers: [TempoMarker]) -> Vec<u8> fails { Error } {
+    validate_extent(sample_rate, sample_limit)?
+    if sample_limit <= 0.0 || markers.len >= 65536 { fail invalid("invalid tempo extent or marker count") }
+    if markers.len == 0 { return encode_unset_beat_data(sample_rate, sample_limit)? }
+    let anchors: Vec<BeatAnchor> = []
+    let beat = markers[0].beat
+    let end = 0.0
+    for i in 0..markers.len {
+        let marker = markers[i]
+        let sample = marker.start * sample_rate
+        let interval = sample_rate * 60.0 / marker.bpm
+        if !sample.is_finite() || sample < 0.0 || sample >= sample_limit ||
+            !marker.bpm.is_finite() || !interval.is_finite() || interval <= 0.0 ||
+            marker.beat < 0 || marker.beat >= 4 { fail invalid("invalid tempo marker") }
+        let beats = if i + 1 < markers.len {
+            let next = markers[i + 1]
+            let exact = (next.start * sample_rate - sample) / interval
+            if !exact.is_finite() || exact <= 0.0 || exact > 4294967295.0 { fail invalid("invalid tempo segment") }
+            aligned_beats(beat, exact, next.beat)
+        } else {
+            ((sample_limit - sample) / interval).ceil()
+        }
+        if !beats.is_finite() || beats < 1.0 || beats > 4294967295.0 { fail invalid("invalid tempo beat count") }
+        anchors.push(BeatAnchor { sample, beat, beats_until_next: beats.to_u32() })
+        beat += beats.to_i64()
+        end = sample + beats * interval
+    }
+    anchors.push(BeatAnchor { sample: end, beat, beats_until_next: 0 })
+    let data = new_beat_data(sample_rate, sample_limit, anchors[..])?
+    data.source = 3
+    encode_beat_data(data)?
+}

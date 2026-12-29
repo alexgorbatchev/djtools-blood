@@ -1,0 +1,85 @@
+namespace djtools
+
+test "native performance round trip" {
+    let anchors = [
+        BeatAnchor { sample: -24000.0, beat: -1, beats_until_next: 4 },
+        BeatAnchor { sample: 72000.0, beat: 3, beats_until_next: 0 },
+    ]
+    let grid = new_beat_data(48000.0, 96000.0, anchors[..])?
+    let beat = encode_beat_data(grid)?
+    let read = decode_beat_data(beat[..])?
+    assert read.default_grid[0].beat == -1
+    assert read.adjusted_grid[1].sample == 72000.0
+    assert beat_grid_bpm(read.sample_rate, read.adjusted_grid[..]) == 120.0
+    let cue = HotCue { position: 8, offset: 0.0, name: "Départ", color: "#FF1080" }
+    let loop_marker = Loop { position: 3, start: 1.0, end: 2.0, name: "Loop", color: "#112233", locked: false }
+    let saved = encode_saved_markers(SavedMarkers {
+        sample_rate: 48000.0, sample_limit: 96000.0, main_cue: .Some(0.0),
+        hot_cues: [cue].to_vec(), loops: [loop_marker].to_vec(),
+    })?
+    let read_markers = decode_saved_performance(beat[..], saved.quick_cues[..], saved.loops[..])?
+    assert read_markers.main_cue == .Some(0.0)
+    assert read_markers.hot_cues[0].position == 8
+    assert read_markers.hot_cues[0].name == "Départ"
+    assert read_markers.hot_cues[0].color == "#FF1080"
+    assert read_markers.loops[0].end == 2.0
+    let changed = set_saved_hot_cue(beat[..], saved.quick_cues[..],
+        HotCue { position: 1, name: "Next", offset: 0.5, color: "#ABCDEF" })?
+    let cleared = clear_saved_hot_cue(changed[..], 8)?
+    let result = decode_saved_performance(beat[..], cleared[..], saved.loops[..])?
+    assert result.hot_cues.len() == 1
+    assert result.hot_cues[0].offset == 0.5
+    assert result.main_cue == .Some(0.0)
+}
+
+test "grid import aligns bars and rejects malformed data" {
+    let markers = [TempoMarker { start: 0.125, bpm: 128.0, beat: 0 },
+        TempoMarker { start: 2.0, bpm: 125.0, beat: 0 }]
+    let encoded = encode_tempo_grid(48000.0, 192000.0, markers[..])?
+    let decoded = decode_beat_data(encoded[..])?
+    assert decoded.source == 3
+    assert decoded.adjusted_grid[0].beats_until_next == 4
+    assert decoded.adjusted_grid[2].sample >= 192000.0
+    let unset = encode_unset_beat_data(48000.0, 0.0)?
+    assert !decode_beat_data(unset[..])?.is_set
+    let raw = q_uncompress(encoded[..])?
+    let mismatched = std.bytes.Bytes.new()
+    mismatched.push_u32_be((raw.len() + 1).to_u32())
+    mismatched.push_bytes(encoded[4..])
+    assert decode_beat_data(mismatched.view_of())?.source == 3
+    assert try { let _ = q_uncompress(mismatched.view_of())?; false } catch { Error.Invalid { .. } => true }
+    assert try { let _ = decode_beat_data(encoded[..10])?; false } catch { Error.Invalid { .. } => true }
+}
+
+test "musical keys support wheel and note spellings" {
+    for index in 0i64..24 {
+        let key = camelot_key(index).unwrap_or("")
+        assert parse_key(key) == .Some(index)
+    }
+    assert parse_key(" A minor ") == .Some(1)
+    assert parse_key("C♯M") == parse_key("D♭ major")
+    assert parse_key("12m") == parse_key("D minor")
+    assert parse_key("none") == .Some(KEY_NONE)
+    assert parse_key("0B").is_none()
+    assert parse_key("C#maybe").is_none()
+}
+
+// Synthetic fixtures emitted by alexgorbatchev/djtools v0.4.0.
+test "released Go saved marker fixture" {
+    let beat = std.enc.hex_decode_vec("0000002a789c002a00d5ff40e770000000000040f7700000000000000000000000000000000000000000000000000000000000000003007780033f")?
+    let cues = std.enc.hex_decode_vec("00000088789c6280000e86fd1fa04c10a22a87dde5f0ca82c4a21218ffff7f8106189b8181818181818181013000afff11ce")?
+    let loops = std.enc.hex_decode_vec("080000000000000000000000000000f0bf000000000000f0bf00000000000000000000000000f0bf000000000000f0bf000000000000044c6f6f70000000000070e740000000000070f7400101ff11223300000000000000f0bf000000000000f0bf00000000000000000000000000f0bf000000000000f0bf00000000000000000000000000f0bf000000000000f0bf00000000000000000000000000f0bf000000000000f0bf00000000000000000000000000f0bf000000000000f0bf000000000000")?
+    let decoded = decode_saved_performance(beat[..], cues[..], loops[..])?
+    assert decoded.sample_rate == 48000.0
+    assert decoded.main_cue == .Some(0.0)
+    assert decoded.hot_cues[0].position == 8
+    assert decoded.hot_cues[0].offset == 0.0
+    assert decoded.hot_cues[0].color == "#FF1080"
+    assert decoded.loops[0].name == "Loop"
+    assert decoded.loops[0].start == 1.0
+    assert decoded.loops[0].end == 2.0
+    let produced = encode_saved_markers(SavedMarkers { sample_rate: 48000.0, sample_limit: 96000.0,
+        main_cue: .Some(0.0), hot_cues: decoded.hot_cues.clone(), loops: decoded.loops.clone() })?
+    assert q_uncompress(produced.quick_cues[..])? == q_uncompress(cues[..])?
+    assert produced.loops == loops
+}

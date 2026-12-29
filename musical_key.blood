@@ -1,0 +1,63 @@
+namespace djtools
+
+pub const KEY_NONE: i64 = -1
+pub const KEY_MAX: i64 = 23
+
+pub fn key_from_pitch_class(pitch: i64, minor: bool) -> i64 {
+    let normalized = (pitch % 12 + 12) % 12
+    if minor { ((normalized + 3) * 7 % 12) * 2 + 1 } else { (normalized * 7 % 12) * 2 }
+}
+
+// None denotes invalid syntax. The recognized word "none" returns Some(KEY_NONE).
+pub fn parse_key(text: str) -> Option<i64> {
+    let value = text.trim()
+    let lower = std.text.lower(value)
+    if lower == "none" { return .Some(KEY_NONE) }
+    if value.is_empty() { return .None }
+    let first = lower.byte(0)
+    if first >= 49 && first <= 57 && lower.len() >= 2 {
+        let end = lower.len() - 1
+        if !lower.is_char_boundary(end) { return .None }
+        let number = try { std.num.parse_i64(lower[..end])? } catch { std.Malformed | std.Overflow => return .None }
+        if number < 1 || number > 12 || end > 2 { return .None }
+        return match lower.byte(end) {
+            97 => .Some((number + 4) % 12 * 2 + 1),
+            98 => .Some((number + 4) % 12 * 2),
+            100 => .Some((number - 1) * 2),
+            109 => .Some((number - 1) * 2 + 1),
+            _ => .None,
+        }
+    }
+    let pitch: i64 = match first {
+        97 => 9, 98 => 11, 99 => 0, 100 => 2, 101 => 4, 102 => 5, 103 => 7,
+        _ => return .None,
+    }
+    let suffix = value[1..]
+    let accidental: i64 = 0
+    let width: u64 = 0
+    if suffix.starts_with("#") || suffix.starts_with("♯") {
+        accidental = 1
+        width = if suffix.starts_with("#") { 1 } else { 3 }
+    } else if suffix.starts_with("b") || suffix.starts_with("♭") {
+        accidental = -1
+        width = if suffix.starts_with("b") { 1 } else { 3 }
+    }
+    let mode = suffix[width..].trim()
+    let minor = if mode == "M" {
+        false
+    } else {
+        match std.text.lower(mode) {
+            "" | "maj" | "major" => false,
+            "m" | "min" | "minor" => true,
+            _ => return .None,
+        }
+    }
+    .Some(key_from_pitch_class(pitch + accidental, minor))
+}
+
+pub fn camelot_key(index: i64) -> Option<str> {
+    if index < 0 || index > KEY_MAX { return .None }
+    let number = (index / 2 + 7) % 12 + 1
+    let mode = if index % 2 == 0 { "B" } else { "A" }
+    .Some("${number}${mode}")
+}

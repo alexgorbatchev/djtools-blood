@@ -1,0 +1,16 @@
+Package {
+    name: "djtools"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    caps: [.Fs, .Process, .Random, .Env, .Clock]
+    deps: [
+        Dep { name: "engine_library", source: .Git { url: "https://github.com/alexgorbatchev/engine-library-blood.git", rev: "7768d42968abb3131661845c77e025e2c3f51c91" }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
+        Dep { name: "audio_metadata", source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "498c2796b3be6590ec7f1fde16648a5d554c3db4" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Dep { name: "xml", source: .Blood },
+    ]
+    grants: [
+        Grant { via: ["audio_metadata", "cli_deps"], caps: [.Fs, .Env, .Process] },
+        Grant { via: ["audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Grant { via: ["audio_metadata", "chromaprint", "audio"], caps: [.Fs] },
+    ]
+}

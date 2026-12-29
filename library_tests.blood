@@ -1,0 +1,19 @@
+namespace djtools
+
+test "portable catalog validates and removes nested membership" {
+    let library = Library {
+        songs: [Song { id: 7, title: "Élan", path: "/music/elan.wav" }, Song { id: 8, corrupt: true }].to_vec(),
+        playlists: [Playlist { name: "Folder", children: [
+            Playlist { id: 4, name: "Ordered", songs: [8i64, 7].to_vec() },
+        ].to_vec() }].to_vec(),
+    }
+    let restored = library_from_json(library.to_json()?)?
+    assert restored.playlists[0].children[0].songs[0] == 8
+    assert restored.song_by_title("éLan").is_some()
+    assert restored.playlist_by_name("Ordered").is_some()
+    assert restored.remove_corrupt() == 1
+    assert restored.playlists[0].children[0].songs == [7i64].to_vec()
+    assert restored.remove_song(7)
+    assert restored.playlists[0].children[0].songs.is_empty()
+    assert try { restored.add_song(Song { id: 0 })?; false } catch { Error.Invalid { .. } => true }
+}

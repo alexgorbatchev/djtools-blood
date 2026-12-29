@@ -1,0 +1,257 @@
+namespace djtools
+
+@derive(std.Json)
+pub struct HotCue { pub position: i64, pub offset: f64, pub name: str, pub color: str }
+
+@derive(std.Json)
+pub struct Loop { pub position: i64, pub start: f64, pub end: f64, pub name: str, pub color: str, pub locked: bool }
+
+pub struct SavedMarkers {
+    pub sample_rate: f64
+    pub sample_limit: f64
+    pub main_cue: Option<f64>
+    pub hot_cues: Vec<HotCue>
+    pub loops: Vec<Loop>
+}
+
+pub struct SavedPerformance {
+    pub sample_rate: f64
+    pub main_cue: Option<f64>
+    pub main_cue_original: Option<f64>
+    pub hot_cues: Vec<HotCue>
+    pub loops: Vec<Loop>
+}
+
+pub struct SavedMarkerBlobs { pub quick_cues: Vec<u8>, pub loops: Vec<u8> }
+
+priv struct Slot { name: str, record: u64, end: u64 }
+
+priv fn read_slot(raw: [u8], at: u64, width: u64) -> Slot fails { Error } {
+    if at >= raw.len { fail invalid("missing saved marker slot") }
+    let record = at + 1 + raw[at].to_u64()
+    let end = record + width
+    if end > raw.len { fail invalid("truncated saved marker slot") }
+    let name = try { std.text.from_utf8_slice(raw[(at + 1)..record])? }
+        catch { _ => fail invalid("invalid UTF-8 marker name") }
+    Slot { name: move name, record, end }
+}
+
+priv fn rgb(bytes: [u8]) -> str { "#${std.text.upper(std.enc.hex_str(bytes))}" }
+
+priv fn optional_cue(sample: f64, rate: f64) -> Option<f64> fails { Error } {
+    if sample == -1.0 { return .None }
+    let seconds = sample / rate
+    if !seconds.is_finite() { fail invalid("invalid main cue position") }
+    .Some(seconds)
+}
+
+priv fn read_cues(raw: [u8], rate: f64) -> (Vec<HotCue>, Option<f64>, Option<f64>) fails { Error } {
+    if raw.len < 8 || std.bytes.load_u64_be(raw, 0) != 8 { fail invalid("invalid hot cue count") }
+    let cues: Vec<HotCue> = []
+    let at: u64 = 8
+    for position in 1i64..9 {
+        let slot = read_slot(raw, at, 12)?
+        at = slot.end
+        let samples = std.f64.from_bits(std.bytes.load_u64_be(raw, slot.record))
+        if samples != -1.0 {
+            let offset = samples / rate
+            if !offset.is_finite() || offset < 0.0 { fail invalid("invalid hot cue position") }
+            cues.push(HotCue { position, offset, name: slot.name.clone(), color: rgb(raw[(at - 3)..at]) })
+        }
+    }
+    if raw.len - at != 17 { fail invalid("invalid main cue trailer") }
+    let current = optional_cue(std.f64.from_bits(std.bytes.load_u64_be(raw, at)), rate)?
+    let original = optional_cue(std.f64.from_bits(std.bytes.load_u64_be(raw, at + 9)), rate)?
+    (move cues, current, original)
+}
+
+priv fn read_loops(raw: [u8], rate: f64) -> Vec<Loop> fails { Error } {
+    if raw.len < 8 || std.bytes.load_u64_le(raw, 0) != 8 { fail invalid("invalid loop count") }
+    let loops: Vec<Loop> = []
+    let at: u64 = 8
+    for position in 1i64..9 {
+        let slot = read_slot(raw, at, 22)?
+        at = slot.end
+        let first = std.f64.from_bits(std.bytes.load_u64_le(raw, slot.record))
+        let last = std.f64.from_bits(std.bytes.load_u64_le(raw, slot.record + 8))
+        if first != -1.0 || last != -1.0 {
+            let start = first / rate
+            let end = last / rate
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start { fail invalid("invalid loop bounds") }
+            loops.push(Loop { position, start, end, name: slot.name.clone(), color: rgb(raw[(at - 3)..at]), locked: false })
+        }
+    }
+    if at != raw.len { fail invalid("unexpected loop bytes") }
+    move loops
+}
+
+pub fn decode_saved_performance(beat: [u8], cues: [u8], loops: [u8]) -> SavedPerformance fails { Error } {
+    if cues.len == 0 && loops.len == 0 {
+        return SavedPerformance { sample_rate: 0.0, main_cue: .None, main_cue_original: .None, hot_cues: [], loops: [] }
+    }
+    let header = q_uncompress(beat)?
+    if header.len() < 17 { fail invalid("missing saved-position sample rate") }
+    let sample_rate = std.f64.from_bits(std.bytes.load_u64_be(header[..], 0))
+    validate_extent(sample_rate, 0.0)?
+    let (hot_cues, main_cue, main_cue_original): (Vec<HotCue>, Option<f64>, Option<f64>) = if cues.len == 0 {
+        ([], .None, .None)
+    } else {
+        let raw = q_uncompress(cues)?
+        read_cues(raw[..], sample_rate)?
+    }
+    let saved_loops = if loops.len == 0 { [] } else { read_loops(loops, sample_rate)? }
+    SavedPerformance { sample_rate, main_cue, main_cue_original, hot_cues: move hot_cues, loops: move saved_loops }
+}
+
+priv fn validate_slot(position: i64) fails { Error } {
+    if position < 1 || position > 8 { fail invalid("saved marker slot must be 1–8") }
+}
+
+priv fn write_name(mut raw: std.bytes.Bytes, name: str) fails { Error } {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() > 255 { fail invalid("saved marker name exceeds 255 bytes") }
+    raw.push_byte(bytes.len().to_u8())
+    raw.push_bytes(bytes[..])
+}
+
+priv fn write_color(mut raw: std.bytes.Bytes, color: str) fails { Error } {
+    let bytes = std.bytes.of_str(color)
+    if bytes.len() != 7 || bytes[0] != 35 { fail invalid("expected saved marker color #RRGGBB") }
+    let hex = try { std.text.from_utf8_slice(bytes[1..])? } catch { _ => fail invalid("invalid marker color") }
+    let decoded = try { std.enc.hex_decode_vec(hex)? } catch { _ => fail invalid("invalid marker color") }
+    raw.push_bytes(decoded[..])
+}
+
+priv fn cue_record(name: str, samples: f64, alpha: u8, color: str) -> std.bytes.Bytes fails { Error } {
+    let raw = std.bytes.Bytes.new()
+    write_name(mut raw, name)?
+    raw.push_u64_be(samples.to_bits())
+    raw.push_byte(alpha)
+    write_color(mut raw, color)?
+    move raw
+}
+
+priv fn empty_cue() -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0)
+    raw.push_u64_be((-1.0f64).to_bits())
+    raw.push_u32_be(0)
+    move raw
+}
+
+priv fn empty_loop() -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(0)
+    raw.push_u64_le((-1.0f64).to_bits())
+    raw.push_u64_le((-1.0f64).to_bits())
+    raw.push_u32_le(0)
+    raw.push_u16_le(0)
+    move raw
+}
+
+priv fn marker_sample(seconds: f64, markers: SavedMarkers, is_end: bool) -> f64 fails { Error } {
+    let sample = seconds * markers.sample_rate
+    if !sample.is_finite() || sample < 0.0 || sample > markers.sample_limit ||
+        (!is_end && sample == markers.sample_limit) { fail invalid("marker falls outside the media extent") }
+    sample
+}
+
+pub fn encode_saved_markers(markers: SavedMarkers) -> SavedMarkerBlobs fails { Error } {
+    validate_extent(markers.sample_rate, markers.sample_limit)?
+    if markers.sample_limit == 0.0 { fail invalid("empty media extent") }
+    let cue_slots: Vec<Option<u64>> = [.None, .None, .None, .None, .None, .None, .None, .None]
+    let loop_slots: Vec<Option<u64>> = [.None, .None, .None, .None, .None, .None, .None, .None]
+    for i in 0..markers.hot_cues.len() {
+        let position = markers.hot_cues[i].position
+        validate_slot(position)?
+        let index = (position - 1).to_u64()
+        if cue_slots[index] is .Some(_) { fail invalid("duplicate hot cue slot") }
+        cue_slots[index] = .Some(i)
+    }
+    for i in 0..markers.loops.len() {
+        let position = markers.loops[i].position
+        validate_slot(position)?
+        let index = (position - 1).to_u64()
+        if loop_slots[index] is .Some(_) { fail invalid("duplicate loop slot") }
+        loop_slots[index] = .Some(i)
+    }
+    let cues = std.bytes.Bytes.new()
+    let loops = std.bytes.Bytes.new()
+    cues.push_u64_be(8)
+    loops.push_u64_le(8)
+    for i in 0..8 {
+        let record = if cue_slots[i] is .Some(index) {
+            let cue = markers.hot_cues[index]
+            cue_record(cue.name, marker_sample(cue.offset, markers, false)?, 255, cue.color)?
+        } else { empty_cue() }
+        cues.push_bytes(record.view_of())
+        if loop_slots[i] is .Some(index) {
+            let item = markers.loops[index]
+            let start = marker_sample(item.start, markers, false)?
+            let end = marker_sample(item.end, markers, true)?
+            if end <= start || item.locked { fail invalid("invalid or unsupported locked loop") }
+            write_name(mut loops, item.name)?
+            loops.push_u64_le(start.to_bits())
+            loops.push_u64_le(end.to_bits())
+            loops.push_bytes([1u8, 1, 255][..])
+            write_color(mut loops, item.color)?
+        } else {
+            let empty = empty_loop()
+            loops.push_bytes(empty.view_of())
+        }
+    }
+    let main = if markers.main_cue is .Some(value) { marker_sample(value, markers, false)? } else { -1.0 }
+    cues.push_u64_be(main.to_bits())
+    cues.push_byte(0)
+    cues.push_u64_be(main.to_bits())
+    SavedMarkerBlobs { quick_cues: q_compress(cues.view_of())?, loops: std.bytes.Bytes.into_vec(move loops) }
+}
+
+priv fn cue_payload(cues: [u8]) -> Vec<u8> fails { Error } {
+    if cues.len != 0 { return q_uncompress(cues)? }
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(8)
+    for _ in 0..8 {
+        let empty = empty_cue()
+        raw.push_bytes(empty.view_of())
+    }
+    raw.push_u64_be((-1.0f64).to_bits())
+    raw.push_byte(0)
+    raw.push_u64_be((-1.0f64).to_bits())
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn edit_cue(payload: [u8], position: i64, cue: Option<HotCue>, rate: f64) -> Vec<u8> fails { Error } {
+    let _ = read_cues(payload, rate)?
+    let at: u64 = 8
+    for _ in 1i64..position {
+        at = read_slot(payload, at, 12)?.end
+    }
+    let old = read_slot(payload, at, 12)?
+    let record = if cue is .Some(item) {
+        let samples = item.offset * rate
+        if !samples.is_finite() || samples < 0.0 { fail invalid("invalid hot cue offset") }
+        let old_position = std.f64.from_bits(std.bytes.load_u64_be(payload, old.record))
+        let alpha = if old_position == -1.0 { 255 } else { payload[old.record + 8] }
+        cue_record(item.name, samples, alpha, item.color)?
+    } else { empty_cue() }
+    let result = std.bytes.Bytes.new()
+    result.push_bytes(payload[..at])
+    result.push_bytes(record.view_of())
+    result.push_bytes(payload[old.end..])
+    q_compress(result.view_of())?
+}
+
+pub fn set_saved_hot_cue(beat: [u8], cues: [u8], cue: HotCue) -> Vec<u8> fails { Error } {
+    validate_slot(cue.position)?
+    let data = decode_beat_data(beat)?
+    let payload = cue_payload(cues)?
+    edit_cue(payload[..], cue.position, .Some(cue.clone()), data.sample_rate)?
+}
+
+pub fn clear_saved_hot_cue(cues: [u8], position: i64) -> Vec<u8> fails { Error } {
+    validate_slot(position)?
+    if cues.len == 0 { return [] }
+    let payload = cue_payload(cues)?
+    edit_cue(payload[..], position, .None, 1.0)?
+}
