@@ -45,3 +45,28 @@ test "Engine synthetic export and read-only import preserve ordered identity and
         } catch { audio_metadata.Error.Cancelled => true, _ => ? }
     }
 }
+
+test "Engine import keeps Rust local playlist members and distinguishes foreign origins" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("djtools-engine-memberships")?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("m.db")?
+        let db = engine_library.create(path)?
+        let playlist = engine_library.create_playlist(db, "Mixed sources", 0)?
+        // Rust stores local tracks with NULL origins and refers to them by collection UUID and track ID.
+        engine_library.transaction(db, "DROP TRIGGER trigger_after_insert_Track_fix_origin;
+            INSERT INTO Track(id,path) VALUES(9,'local.wav');
+            INSERT INTO Track(id,path,originTrackId,originDatabaseUuid)
+                VALUES(10,'imported.wav',9,'foreign-source');
+            INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+                VALUES(101,${playlist},9,'unavailable-source',0,0),
+                    (102,${playlist},9,'foreign-source',103,0),
+                    (103,${playlist},9,(SELECT uuid FROM Information),101,0);")?
+
+        let imported = import_engine(path)?
+        assert imported.songs[0].id == 9
+        assert imported.songs[0].origin_database_uuid == .None
+        assert imported.songs[0].origin_track_id == .None
+        assert imported.playlists[0].songs == [10i64, 9].to_vec()
+    }
+}
