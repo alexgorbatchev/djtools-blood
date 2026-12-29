@@ -13,7 +13,7 @@ Read and write DJ collection data in Blood. The baselines are [Go DJTools v0.4.0
 | `import_serato`, `extract_serato_song`, `extract_serato_crates`, `read_serato_crate`, `save_serato_crate`, `decode_serato_crate`, `encode_serato_crate` | Read and write UTF-16 crate streams. Import ordered memberships with per-path warnings, local metadata and supported Serato ID3 markers. Set `SeratoImportOptions.media_root` to the directory whose files may be probed. Direct song extraction takes one explicitly selected local file. |
 | `decode_serato_geobs`, `parse_serato_markers2`, `parse_serato_legacy_markers`, `merge_serato_legacy` | Read plain ID3 GEOB frames and decode Serato marker formats, preserving raw GEOB data and unknown Markers2 entries. |
 
-Use Blood 0.0.25. Engine database operations require SQLite CLI 3.53.4 or a compatible build with `-noinit`, `-ifexists`, `-nofollow` and `-safe`, plus the POSIX `link` utility for publication. Set the options' `sqlite` path if needed. Serato audio metadata requires FFprobe. Run `just setup` followed by `just check`. Tests use synthetic SQLite databases, XML, crate and marker records and generated silent WAV. The native source coverage percentage is unmeasured. See [the compatibility inventory](COMPATIBILITY.md).
+Use Blood 0.0.25. Engine database operations require SQLite CLI 3.53.4 or a compatible build with `-noinit`, `-ifexists`, `-nofollow` and `-safe`, plus the POSIX `link` utility for publication. Set the options' `sqlite` path if needed. Serato audio metadata requires FFprobe. Run `just setup` followed by `just check`. Tests use synthetic SQLite databases, XML, crate and marker records, and generated silent WAV and FLAC. The native source coverage percentage is unmeasured. See [the compatibility inventory](COMPATIBILITY.md).
 
 ## Installation
 
@@ -27,7 +27,7 @@ Package {
     deps: [
         Dep { name: "djtools", source: .Git {
             url: "https://github.com/alexgorbatchev/djtools-blood.git",
-            rev: "a7818cd322ec22ef3014ced9858bde33244d1458",
+            rev: "a3de402c0863bb38dbca1a902387e88f7a73d757",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
     ]
     grants: [
