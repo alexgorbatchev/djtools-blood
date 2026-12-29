@@ -4,7 +4,7 @@ Package {
     toolchain: "0.0.25"
     caps: [.Fs, .Process, .Random, .Env, .Clock]
     deps: [
-        Dep { name: "engine_library", source: .Git { url: "https://github.com/alexgorbatchev/engine-library-blood.git", rev: "ea75598b33a37bb1b3f4dd621b7cc76b402b40ee" }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
+        Dep { name: "engine_library", source: .Git { url: "https://github.com/alexgorbatchev/engine-library-blood.git", rev: "51627776788ea6cb4724033cde3ef832fdd4870c" }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
         Dep { name: "audio_metadata", source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "498c2796b3be6590ec7f1fde16648a5d554c3db4" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
         Dep { name: "xml", source: .Blood },
     ]

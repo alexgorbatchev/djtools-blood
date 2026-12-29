@@ -40,8 +40,8 @@ Lock {
       name: "engine_library"
       url: "https://github.com/alexgorbatchev/engine-library-blood.git"
       version: "0.1.0"
-      commit: "ea75598b33a37bb1b3f4dd621b7cc76b402b40ee"
-      hash: "blake3:b1cf76ee4196ee193a5da5efe3a7ea7fe1aaca7999f9fffcce4093fb291e19b0"
+      commit: "51627776788ea6cb4724033cde3ef832fdd4870c"
+      hash: "blake3:40cb22bedf3b8bea0ebb5b33df8c0eb71515654bb831cdeecd65acf95bed23ae"
       deps: ["audio_metadata"]
       caps: [.Clock, .Env, .Fs, .Process, .Random]
     }
