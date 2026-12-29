@@ -1,0 +1,362 @@
+namespace djtools
+
+@derive(Copy)
+pub enum DurationUnit { Seconds, Milliseconds }
+
+pub struct EngineImportOptions {
+    pub duration_unit: DurationUnit = .Seconds
+    pub preserve_paths: bool = false
+    pub original_grids: bool = false
+    pub original_cues: bool = false
+    pub fallback_sample_rate: f64 = 44100.0
+    pub sqlite: str = "sqlite3"
+}
+
+@derive(std.Json)
+priv struct EngineInfo { uuid: Option<str>, version: Option<str> }
+
+@derive(std.Json, Copy)
+priv struct EngineTrackFlags {
+    id: i64
+    is_analyzed: i64
+    is_beat_grid_locked: i64
+    is_played: i64
+    explicit_lyrics: i64
+}
+
+@derive(std.Json)
+priv struct EngineRaw {
+    id: i64
+    beat_hex: Option<str>
+    cues_hex: Option<str>
+    loops_hex: Option<str>
+    track_hex: Option<str>
+    overview_hex: Option<str>
+    active_on_load_loops: Option<i64>
+    third_party_source_id: Option<i64>
+}
+
+@derive(std.Json, Copy)
+priv struct EngineCount { count: u64 }
+
+pub fn import_engine(source: str, options: EngineImportOptions = EngineImportOptions {},
+    token: audio_metadata.CancellationToken = audio_metadata.CancellationToken {}) -> Library
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Error, engine_library.Error, audio_metadata.Error, std.sys.IoError, std.json.Bad } {
+    audio_metadata.check_cancel(token)?
+    validate_extent(options.fallback_sample_rate, 0.0)?
+    let path = engine_db_path(source)?
+    let db = engine_library.open(path, false, options.sqlite)?
+    let base = try { std.path.parent(db.path())? } catch { std.NotFound => "." }
+    let info = std.json.decode<Vec<EngineInfo>>(engine_library.query_json(db, "
+        SELECT uuid, schemaVersionMajor || '.' || schemaVersionMinor || '.' || schemaVersionPatch AS version
+        FROM Information ORDER BY id LIMIT 1;")?)?
+    let library = Library {}
+    if !info.is_empty() {
+        library.database_uuid = info[0].uuid.clone()
+        library.schema_version = info[0].version.clone()
+    }
+    library.artwork = std.json.decode<Vec<Artwork>>(engine_library.query_json(db, "
+        SELECT id, hash, CASE WHEN albumArt IS NOT NULL THEN hex(albumArt) END AS data_hex
+        FROM AlbumArt ORDER BY id;")?)?
+    let divisor = if options.duration_unit is .Seconds { "1.0" } else { "1000.0" }
+    library.songs = std.json.decode<Vec<Song>>(engine_library.query_json(db, "
+        SELECT id, COALESCE(title,'') AS title, COALESCE(artist,'') AS artist,
+            COALESCE(composer,'') AS composer, COALESCE(album,'') AS album,
+            COALESCE(genre,'') AS genre, COALESCE(fileType,'') AS file_type,
+            COALESCE(fileBytes,0) AS size, COALESCE(length,0) / ${divisor} AS length,
+            NULLIF(year,0) AS year, bpm, bpmAnalyzed AS bpm_analyzed,
+            CAST(lastEditTime AS TEXT) AS date_modified, CAST(dateAdded AS TEXT) AS date_added,
+            CAST(dateCreated AS TEXT) AS date_created, COALESCE(bitrate,0) AS bitrate,
+            COALESCE(comment,'') AS comment, COALESCE(rating,0) AS rating,
+            COALESCE(path,'') AS path, COALESCE(remixer,'') AS remixer, key,
+            COALESCE(label,'') AS label,
+            originDatabaseUuid AS origin_database_uuid, originTrackId AS origin_track_id,
+            NULLIF(albumArtId,0) AS album_art_id, CAST(timeLastPlayed AS TEXT) AS time_last_played,
+            COALESCE(playedIndicator,0) AS played_indicator,
+            streamingSource AS streaming_source, uri, streamingFlags AS streaming_flags,
+            albumArtSourceHash AS album_art_source_hash
+        FROM Track ORDER BY id;")?)?
+    let flags = std.json.decode<Vec<EngineTrackFlags>>(engine_library.query_json(db, "
+        SELECT id, COALESCE(isAnalyzed,0) AS is_analyzed, COALESCE(isBeatGridLocked,0) AS is_beat_grid_locked,
+            COALESCE(isPlayed,0) AS is_played, COALESCE(explicitLyrics,0) AS explicit_lyrics FROM Track ORDER BY id;")?)?
+    if flags.len() != library.songs.len() { fail invalid("Engine tracks changed during import") }
+    let raw = std.json.decode<Vec<EngineRaw>>(engine_library.query_json(db, "
+        SELECT trackId AS id, CASE WHEN beatData IS NOT NULL THEN hex(beatData) END AS beat_hex,
+            CASE WHEN quickCues IS NOT NULL THEN hex(quickCues) END AS cues_hex,
+            CASE WHEN loops IS NOT NULL THEN hex(loops) END AS loops_hex,
+            CASE WHEN trackData IS NOT NULL THEN hex(trackData) END AS track_hex,
+            CASE WHEN overviewWaveFormData IS NOT NULL THEN hex(overviewWaveFormData) END AS overview_hex,
+            activeOnLoadLoops AS active_on_load_loops, thirdPartySourceId AS third_party_source_id
+        FROM PerformanceData ORDER BY trackId;")?)?
+    let index = Map<i64, u64>.new()
+    for i in 0..raw.len() { index.insert(raw[i].id, i) }
+    for i in 0..library.songs.len() {
+        audio_metadata.check_cancel(token)?
+        let item = library.songs[i].clone()
+        if flags[i].id != item.id { fail invalid("Engine tracks changed during import") }
+        item.is_analyzed = flags[i].is_analyzed != 0
+        item.is_beat_grid_locked = flags[i].is_beat_grid_locked != 0
+        item.is_played = flags[i].is_played != 0
+        item.explicit_lyrics = flags[i].explicit_lyrics != 0
+        if !options.preserve_paths && !item.path.is_empty() {
+            let cleaned = std.text.replace(item.path, "\\", "/")
+            item.path = std.path.normalize(if cleaned.starts_with("/") { cleaned.clone() } else { std.path.join(base, cleaned) })
+        }
+        if index.get_cloned(item.id) is .Some(position) {
+            apply_engine_raw(mut item, raw[position], options)?
+        }
+        library.songs[i] = move item
+    }
+    let seen = Set<i64>.new()
+    library.playlists = read_engine_playlists(db, 0, mut seen, 0, token)?
+    let counts = std.json.decode<Vec<EngineCount>>(engine_library.query_json(db,
+        "SELECT count(*) AS count FROM Playlist;")?)?
+    if seen.len() != counts[0].count { fail invalid("Engine playlists include an orphaned or cyclic hierarchy") }
+    library.validate()?
+    move library
+}
+
+priv fn engine_db_path(source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(source)?.kind == .File { return source.clone() }
+    let nested = std.path.join(source, "Database2/m.db")
+    if std.sys.Fs.exists(nested)? { return move nested }
+    std.path.join(source, "m.db")
+}
+
+priv fn duration_scale(unit: DurationUnit) -> f64 {
+    match unit { .Seconds => 1.0, .Milliseconds => 1000.0 }
+}
+
+priv fn optional_blob(value: Option<str>) -> Vec<u8> fails { Error } {
+    if value is .Some(hex) { return decode_hex(hex)? }
+    []
+}
+
+priv fn apply_engine_raw(mut song: Song, raw: EngineRaw, options: EngineImportOptions) fails { Error } {
+    song.native_performance = .Some(EnginePerformance {
+        beat_hex: raw.beat_hex.clone(), cues_hex: raw.cues_hex.clone(), loops_hex: raw.loops_hex.clone(),
+        track_hex: raw.track_hex.clone(), overview_hex: raw.overview_hex.clone(),
+        active_on_load_loops: raw.active_on_load_loops, third_party_source_id: raw.third_party_source_id,
+    })
+    let beat = optional_blob(raw.beat_hex)?
+    let cues = optional_blob(raw.cues_hex)?
+    let loops = optional_blob(raw.loops_hex)?
+    let rate = options.fallback_sample_rate
+    if !beat.is_empty() {
+        let decoded = decode_beat_data(beat[..])?
+        rate = decoded.sample_rate
+        let anchors = if options.original_grids { decoded.default_grid[..] } else { decoded.adjusted_grid[..] }
+        song.grid = engine_grid(rate, anchors)?
+    }
+    song.sample_rate = .Some(rate)
+    if !cues.is_empty() {
+        let uncompressed = q_uncompress(cues[..])?
+        let (hot, current, original) = read_cues(uncompressed[..], rate)?
+        song.cues = move hot
+        song.cue = if options.original_cues { original } else { current }
+    }
+    if !loops.is_empty() { song.loops = read_loops(loops[..], rate)? }
+}
+
+priv fn engine_grid(rate: f64, anchors: [BeatAnchor]) -> Vec<TempoMarker> fails { Error } {
+    if anchors.len == 0 { return [] }
+    validate_beat_anchors(anchors)?
+    let markers: Vec<TempoMarker> = []
+    for i in 0..(anchors.len - 1) {
+        let segment = anchors[i]
+        let bpm = rate * 60.0 * segment.beats_until_next.to_f64() / (anchors[i+1].sample - segment.sample)
+        let start = segment.sample / rate
+        let beat = ((segment.beat % 4) + 4) % 4
+        if i == 0 && start < 0.0 {
+            let period = 60.0 / bpm
+            let skipped = (-start / period).ceil()
+            if !skipped.is_finite() || skipped >= 9.0e18 { fail invalid("Engine grid offset is out of range") }
+            start = start + skipped * period
+            beat = (beat + skipped.to_i64() % 4) % 4
+        }
+        markers.push(TempoMarker { start, bpm, beat })
+    }
+    move markers
+}
+
+priv fn read_engine_playlists(db: engine_library.Database, parent: i64, mut seen: Set<i64>, depth: u64,
+    token: audio_metadata.CancellationToken) -> Vec<Playlist>
+    needs { std.sys.Process } fails { Error, engine_library.Error, audio_metadata.Error, std.sys.IoError, std.json.Bad } {
+    if depth > 128 { fail invalid("Engine playlist nesting exceeds 128 levels") }
+    let playlists: Vec<Playlist> = []
+    for row in engine_library.playlists(db, parent)? {
+        audio_metadata.check_cancel(token)?
+        if seen.contains(row.id) { fail invalid("cyclic Engine playlist hierarchy") }
+        seen.insert(row.id)
+        let songs: Vec<i64> = []
+        for membership in engine_library.memberships(db, row.id)? {
+            if membership.local_track_id is .Some(id) { songs.push(id) }
+        }
+        playlists.push(Playlist { id: row.id, name: row.title.clone().unwrap_or(""), songs: move songs,
+            children: read_engine_playlists(db, row.id, mut seen, depth + 1, token)? })
+    }
+    move playlists
+}
+
+pub struct EngineExportOptions {
+    pub duration_unit: DurationUnit = .Seconds
+    pub sqlite: str = "sqlite3"
+}
+
+pub fn export_engine(library: Library, destination: str, options: EngineExportOptions = EngineExportOptions {},
+    token: audio_metadata.CancellationToken = audio_metadata.CancellationToken {})
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Error, engine_library.Error, audio_metadata.Error, std.sys.IoError, std.json.Bad } {
+    audio_metadata.check_cancel(token)?
+    library.validate()?
+    let parent = try { std.path.parent(destination)? } catch { std.NotFound => "." }
+    let stage_id = try { std.Uuid.v4()? } catch { _ => fail invalid("could not allocate Engine staging directory") }
+    let stage = std.path.join(parent, ".djtools-${stage_id.text()}")
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    try {
+        let db = engine_library.create(std.path.join(stage, "m.db"), options.sqlite)?
+        let sql = engine_export_sql(library, options.duration_unit, token)?
+        engine_library.transaction(db, sql)?
+        audio_metadata.check_cancel(token)?
+        engine_library.snapshot(db, destination)?
+    } catch {
+        error => {
+            std.sys.Fs.remove_tree(stage)?
+            fail error
+        }
+    }
+    std.sys.Fs.remove_tree(stage)?
+}
+
+priv fn engine_export_sql(library: Library, unit: DurationUnit, token: audio_metadata.CancellationToken)
+    -> str fails { Error, audio_metadata.Error } {
+    let commands: Vec<str> = []
+    if library.database_uuid is .Some(uuid) && !uuid.is_empty() {
+        commands.push("UPDATE Information SET uuid=${engine_library.sql_text(uuid)};")
+    }
+    for art in library.artwork {
+        audio_metadata.check_cancel(token)?
+        commands.push("INSERT INTO AlbumArt(id,hash,albumArt) VALUES(${art.id},${sql_optional_text(art.hash)},${sql_optional_blob(art.data_hex)?});")
+    }
+    let tracks = library.songs.clone()
+    tracks.sort_by_key(|track| track.id)
+    for track in tracks {
+        audio_metadata.check_cancel(token)?
+        commands.push(engine_track_sql(track, unit)?)
+        commands.push(engine_performance_sql(track)?)
+    }
+    let playlist_ids = Set<i64>.new()
+    collect_playlist_ids(library.playlists[..], mut playlist_ids)
+    let next_playlist: i64 = 1
+    let next_entity: i64 = 1
+    engine_playlist_sql(library.playlists[..], 0, mut playlist_ids, mut next_playlist, mut next_entity, mut commands, token)?
+    std.text.join(commands, "\n")
+}
+
+priv fn sql_optional_text(value: Option<str>) -> str {
+    if value is .Some(text) { return engine_library.sql_text(text) }
+    "NULL"
+}
+
+priv fn sql_optional_blob(value: Option<str>) -> str fails { Error } {
+    if value is .Some(hex) { return engine_library.sql_blob(decode_hex(hex)?[..]) }
+    "NULL"
+}
+
+priv fn sql_number<T: std.Show>(value: Option<T>) -> str {
+    if value is .Some(number) { return "${number}" }
+    "NULL"
+}
+
+priv fn sql_bool(value: bool) -> str { if value { "1" } else { "0" } }
+
+priv fn engine_track_sql(track: Song, unit: DurationUnit) -> str fails { Error } {
+    let duration = track.length * duration_scale(unit)
+    if duration >= 9.0e18 || track.size > 9223372036854775807 { fail invalid("Engine track duration or size is too large") }
+    let filename: str = if std.path.file_name_view(track.path) is .Some(name) { name.to_owned() } else { track.path.clone() }
+    "INSERT INTO Track(id,title,artist,composer,album,genre,fileType,fileBytes,length,year,bpm,bpmAnalyzed,
+        lastEditTime,dateAdded,dateCreated,bitrate,comment,rating,path,filename,remixer,key,label,isAnalyzed,isBeatGridLocked,
+        originDatabaseUuid,originTrackId,albumArtId,timeLastPlayed,isPlayed,playedIndicator,streamingSource,uri,
+        streamingFlags,explicitLyrics,albumArtSourceHash) VALUES(
+        ${track.id},${engine_library.sql_text(track.title)},${engine_library.sql_text(track.artist)},${engine_library.sql_text(track.composer)},${engine_library.sql_text(track.album)},
+        ${engine_library.sql_text(track.genre)},${engine_library.sql_text(track.file_type)},${track.size},${duration.round().to_i64()},${sql_number(track.year)},
+        ${sql_number(track.bpm)},${sql_number(track.bpm_analyzed)},${sql_optional_text(track.date_modified)},
+        ${sql_optional_text(track.date_added)},${sql_optional_text(track.date_created)},${track.bitrate},
+        ${engine_library.sql_text(track.comment)},${track.rating},${engine_library.sql_text(track.path)},${engine_library.sql_text(filename)},${engine_library.sql_text(track.remixer)},
+        ${sql_number(track.key)},${engine_library.sql_text(track.label)},${sql_bool(track.is_analyzed)},${sql_bool(track.is_beat_grid_locked)},
+        ${sql_optional_text(track.origin_database_uuid)},${sql_number(track.origin_track_id)},
+        ${sql_number(track.album_art_id)},${sql_optional_text(track.time_last_played)},${sql_bool(track.is_played)},
+        ${track.played_indicator},${sql_optional_text(track.streaming_source)},${sql_optional_text(track.uri)},
+        ${sql_number(track.streaming_flags)},${sql_bool(track.explicit_lyrics)},${sql_optional_text(track.album_art_source_hash)});"
+}
+
+priv fn engine_performance_sql(track: Song) -> str fails { Error } {
+    let raw = if track.native_performance is .Some(performance) {
+        performance.clone()
+    } else {
+        let rate = track.sample_rate.unwrap_or(44100.0)
+        let limit = track.length * rate
+        if track.grid.is_empty() && track.cue.is_none() && track.cues.is_empty() && track.loops.is_empty() {
+            return "INSERT OR IGNORE INTO PerformanceData(trackId) VALUES(${track.id});"
+        }
+        let beat = if track.grid.is_empty() {
+            encode_unset_beat_data(rate, limit)?
+        } else {
+            encode_tempo_grid(rate, limit, track.grid[..])?
+        }
+        let markers = encode_saved_markers(SavedMarkers {
+            sample_rate: rate, sample_limit: limit, main_cue: track.cue, hot_cues: track.cues.clone(), loops: track.loops.clone(),
+        })?
+        EnginePerformance {
+            beat_hex: .Some(std.enc.hex_str(beat[..])), cues_hex: .Some(std.enc.hex_str(markers.quick_cues[..])),
+            loops_hex: .Some(std.enc.hex_str(markers.loops[..])), track_hex: .None, overview_hex: .None,
+            active_on_load_loops: .None, third_party_source_id: .None,
+        }
+    }
+    "INSERT INTO PerformanceData(trackId,beatData,quickCues,loops,trackData,overviewWaveFormData,activeOnLoadLoops,thirdPartySourceId)
+        VALUES(${track.id},${sql_optional_blob(raw.beat_hex)?},${sql_optional_blob(raw.cues_hex)?},
+            ${sql_optional_blob(raw.loops_hex)?},${sql_optional_blob(raw.track_hex)?},
+            ${sql_optional_blob(raw.overview_hex)?},${sql_number(raw.active_on_load_loops)},${sql_number(raw.third_party_source_id)})
+        ON CONFLICT(trackId) DO UPDATE SET beatData=excluded.beatData,quickCues=excluded.quickCues,loops=excluded.loops,
+            trackData=excluded.trackData,overviewWaveFormData=excluded.overviewWaveFormData,
+            activeOnLoadLoops=excluded.activeOnLoadLoops,thirdPartySourceId=excluded.thirdPartySourceId;"
+}
+
+priv fn collect_playlist_ids(playlists: [Playlist], mut ids: Set<i64>) {
+    for playlist in playlists {
+        if playlist.id > 0 { ids.insert(playlist.id) }
+        collect_playlist_ids(playlist.children[..], mut ids)
+    }
+}
+
+priv fn engine_playlist_sql(playlists: [Playlist], parent: i64, mut ids: Set<i64>, mut next_playlist: i64,
+    mut next_entity: i64, mut sql: Vec<str>, token: audio_metadata.CancellationToken)
+    fails { audio_metadata.Error } {
+    let siblings: Vec<i64> = []
+    for item in playlists {
+        if item.id > 0 {
+            siblings.push(item.id)
+        } else {
+            while ids.contains(next_playlist) { next_playlist = next_playlist + 1 }
+            siblings.push(next_playlist)
+            ids.insert(next_playlist)
+        }
+    }
+    for i in 0..playlists.len {
+        audio_metadata.check_cancel(token)?
+        let item = playlists[i]
+        let id = siblings[i]
+        let next = if i + 1 < siblings.len() { siblings[i+1] } else { 0 }
+        sql.push("INSERT INTO Playlist(id,title,parentListId,isPersisted,nextListId,lastEditTime,isExplicitlyExported)
+            VALUES(${id},${engine_library.sql_text(item.name)},${parent},1,${next},strftime('%s'),0);")
+        for j in 0..item.songs.len() {
+            let track_id = item.songs[j]
+            let following = if j + 1 < item.songs.len() { next_entity + 1 } else { 0 }
+            sql.push("INSERT INTO PlaylistEntity(id,listId,trackId,databaseUuid,nextEntityId,membershipReference)
+                SELECT ${next_entity},${id},originTrackId,originDatabaseUuid,${following},0 FROM Track WHERE id=${track_id};")
+            next_entity = next_entity + 1
+        }
+        engine_playlist_sql(item.children[..], id, mut ids, mut next_playlist, mut next_entity, mut sql, token)?
+    }
+}

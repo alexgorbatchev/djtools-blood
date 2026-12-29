@@ -24,6 +24,14 @@ pub struct Song {
     pub sample_rate: Option<f64> = .None
     pub comment: str = ""
     pub play_count: u64 = 0
+    pub time_last_played: Option<str> = .None
+    pub is_played: bool = false
+    pub played_indicator: i64 = 0
+    pub streaming_source: Option<str> = .None
+    pub uri: Option<str> = .None
+    pub streaming_flags: Option<i64> = .None
+    pub explicit_lyrics: bool = false
+    pub album_art_source_hash: Option<str> = .None
     pub rating: u8 = 0
     pub path: str = ""
     pub remixer: str = ""

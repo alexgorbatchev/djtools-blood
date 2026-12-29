@@ -1,11 +1,18 @@
 # DJTools for Blood
 
-Portable DJ collection records and Engine DJ performance codecs. Based on the MIT-licensed [Go DJTools v0.4.0](https://github.com/alexgorbatchev/djtools/tree/234abf628417f61bc0393760e94dbbb758c5888a) used by Engine CLI v2.12.2 and the [Rust DJTools baseline](https://github.com/alexgorbatchev/djtools-rust/tree/bf1fa6210e1eaddb1bff43a852b0efaa6a0147d1) used by the cue library.
+Read and write DJ collection data in Blood. The baselines are [Go DJTools v0.4.0, commit 234abf6](https://github.com/alexgorbatchev/djtools/tree/234abf628417f61bc0393760e94dbbb758c5888a), used by Engine CLI v2.12.2, and [Rust DJTools, commit bf1fa62](https://github.com/alexgorbatchev/djtools-rust/tree/bf1fa6210e1eaddb1bff43a852b0efaa6a0147d1), used by Cue's local collection library.
 
-The `djtools` namespace exposes `decode_saved_performance`, `encode_saved_markers`, `set_saved_hot_cue`, `clear_saved_hot_cue`, the native beat-grid codecs, and Engine key conversion. Marker positions and lengths are in seconds. Saved slots are one-based and beat indices are zero-based relative to each grid. An unset main cue is distinct from a cue at zero. Marker updates keep adjacent native slots, alpha and main-cue history. Qt blobs are bounded and checked during decode.
+| API | Behavior |
+| --- | --- |
+| `decode_saved_performance`, `encode_saved_markers`, `set_saved_hot_cue`, `clear_saved_hot_cue` | Decode saved main and hot cues and loops, encode markers for Engine, or edit a single saved hot cue. Slots are one-based. Unset and time zero are distinct. Single-slot updates retain the other slots, alpha bytes and native main-cue history. |
+| `decode_beat_data`, `encode_beat_data`, `new_beat_data`, `encode_tempo_grid`, `encode_unset_beat_data`, `validate_beat_anchors`, `beat_grid_bpm`, `q_compress`, `q_uncompress` | Convert native Engine beat grids and Qt/zlib payloads. Portable grid beat indices are zero-based and marker positions are in seconds. |
+| `parse_key`, `key_from_pitch_class`, `camelot_key` | Convert note names and wheel notation to and from Engine key indices. |
+| `Library`, `load_library`, `library_from_json` | Validate, look up, remove and serialize tracks, nested playlists, markers and artwork. |
+| `import_engine`, `export_engine` | Import an Engine database or collection directory read-only. Export a new Engine 3.0.2 database including track, artwork, performance and ordered playlist rows. Uses local track IDs and distinct origin database UUID/track ID pairs. Export publishes via no-clobber SQLite snapshot. Set the source and destination duration units explicitly when known. |
+| `parse_rekordbox`, `read_rekordbox`, `import_rekordbox`, `rekordbox_to_library`, `rekordbox_from_library`, `rekordbox_xml`, `save_rekordbox` | Read or write an attribute-preserving XML element tree and convert collections, ordered nested playlists, local file URLs, tempo changes, cues and loops. |
+| `import_serato`, `extract_serato_song`, `extract_serato_crates`, `read_serato_crate`, `save_serato_crate`, `decode_serato_crate`, `encode_serato_crate` | Read and write UTF-16 crate streams. Import ordered memberships with per-path warnings, local metadata and supported Serato ID3 markers. Set `SeratoImportOptions.media_root` to the directory whose files may be probed. Direct song extraction takes one explicitly selected local file. |
+| `decode_serato_geobs`, `parse_serato_markers2`, `parse_serato_legacy_markers`, `merge_serato_legacy` | Read plain ID3 GEOB frames and decode Serato marker formats, preserving raw GEOB data and unknown Markers2 entries. |
 
-`Library` models portable tracks, nested playlists and artwork. At this revision, applications use `engine_library` directly for native database operations. The format adapters are in development.
-
-Check with Blood 0.0.25 using `just setup` and `just check`. Tests use generated data, including byte-for-byte uncompressed cue payloads and raw loop payloads from the released Go package. Native Blood source coverage is unmeasured.
+Use Blood 0.0.25. Engine database operations require SQLite CLI 3.53.4 or a compatible build with `-noinit`, `-ifexists`, `-nofollow` and `-safe`, plus the POSIX `link` utility for publication. Set the options' `sqlite` path if needed. Serato audio metadata requires FFprobe. Run `just setup` followed by `just check`. Tests use synthetic SQLite databases, XML, crate and marker records and generated silent WAV. The native source coverage percentage is unmeasured. See [the compatibility inventory](COMPATIBILITY.md).
 
 [MIT](LICENSE).

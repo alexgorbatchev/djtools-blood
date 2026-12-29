@@ -1,0 +1,120 @@
+namespace djtools
+
+pub struct SeratoCrate {
+    pub name: str = ""
+    pub version: str = ""
+    pub paths: Vec<str> = []
+}
+
+pub fn decode_serato_crate(bytes: [u8]) -> SeratoCrate fails { Error } {
+    if bytes.len > 67108864 { fail invalid("Serato crate exceeds size limit") }
+    let value = SeratoCrate {}
+    read_crate_chunks(bytes, mut value, 0)?
+    move value
+}
+
+priv fn read_crate_chunks(data: [u8], mut crate_value: SeratoCrate, depth: u64) fails { Error } {
+    if depth > 128 { fail invalid("Serato crate nesting exceeds 128 levels") }
+    let at: u64 = 0
+    while at < data.len {
+        if data.len - at < 8 { fail invalid("truncated Serato crate header") }
+        let len = std.bytes.load_u32_be(data, at + 4).to_u64()
+        let into = at + 8
+        if len > data.len - into { fail invalid("truncated Serato crate entry") }
+        let key = data[at..(at+4)]
+        let body = data[into..(into+len)]
+        let kind = std.text.from_utf8_lossy(key)
+        match kind {
+            "otrk" => read_crate_chunks(body, mut crate_value, depth + 1)?,
+            "vrsn" => crate_value.version = decode_utf16(body, false)?,
+            "ptrk" => {
+                let path = decode_utf16(body, false)?
+                if path.is_empty() || path.contains("\0") || path.starts_with("//") { fail invalid("invalid Serato crate path") }
+                crate_value.paths.push(if path.starts_with("/") { path.clone() } else { "/${path}" })
+            },
+            _ => {
+                let first = key[0]
+                if first != 111 && first != 116 && first != 112 && first != 117 && first != 115 && first != 98 {
+                    fail invalid("unknown Serato crate entry type")
+                }
+            },
+        }
+        at = into + len
+    }
+}
+
+priv fn decode_utf16(bytes: [u8], little: bool) -> str fails { Error } {
+    if bytes.len % 2 != 0 { fail invalid("odd UTF-16 byte count") }
+    let units: Vec<u16> = []
+    for i in 0..(bytes.len / 2) {
+        let word = if little { std.bytes.load_u16_le(bytes, i * 2) } else { std.bytes.load_u16_be(bytes, i * 2) }
+        units.push(word)
+    }
+    try { std.utf16.utf16_to_utf8_strict(units[..])? } catch { _ => fail invalid("invalid UTF-16 string") }
+}
+
+priv fn crate_text(text: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    for word in std.utf16.utf8_to_utf16(text) { bytes.push_u16_be(word) }
+    move bytes
+}
+
+priv fn crate_chunk(mut output: std.bytes.Bytes, kind: str, body: [u8]) fails { Error } {
+    if body.len > 67108856 || output.len() + body.len + 8 > 67108864 { fail invalid("Serato crate exceeds size limit") }
+    output.push_bytes(std.bytes.of_str(kind)[..])
+    output.push_u32_be(body.len.to_u32())
+    output.push_bytes(body)
+}
+
+pub fn encode_serato_crate(value: SeratoCrate) -> Vec<u8> fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let version = if value.version.is_empty() { "1.0/8.0" } else { value.version.clone() }
+    crate_chunk(mut bytes, "vrsn", crate_text(version).view_of())?
+    for path in value.paths {
+        if path.is_empty() || path.contains("\0") || path.starts_with("//") || path == "/" {
+            fail invalid("invalid Serato crate path")
+        }
+        let text = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+        let nested = std.bytes.Bytes.new()
+        crate_chunk(mut nested, "ptrk", crate_text(text).view_of())?
+        crate_chunk(mut bytes, "otrk", nested.view_of())?
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn read_serato_crate(path: str) -> SeratoCrate
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 67108864)?
+    let value = decode_serato_crate(bytes.view_of())?
+    let .Some(filename) = std.path.file_name_view(path) else { fail invalid("expected a named .crate file") }
+    if filename.len() <= 6 || !filename.ends_with(".crate") { fail invalid("expected a named .crate file") }
+    value.name = filename[..(filename.len() - 6)].clone()
+    move value
+}
+
+pub fn save_serato_crate(value: SeratoCrate, path: str)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = encode_serato_crate(value)?
+    std.sys.Fs.write_atomic(path, bytes[..])?
+}
+
+pub fn extract_serato_crates(base: str) -> Vec<SeratoCrate>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let options = [std.path.join(base, "_Serato_/Subcrates"), std.path.join(base, "Subcrates"), base.clone()]
+    for directory in options {
+        let entries = try { std.sys.Fs.list(directory)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            _ => ?,
+        }
+        let paths: Vec<str> = []
+        for entry in entries {
+            if entry.kind == .File && entry.name.ends_with(".crate") { paths.push(std.path.join(directory, entry.name)) }
+        }
+        if paths.is_empty() { continue }
+        paths.sort()
+        let crates: Vec<SeratoCrate> = []
+        for path in paths { crates.push(read_serato_crate(path)?) }
+        return move crates
+    }
+    fail invalid("no Serato .crate files found")
+}

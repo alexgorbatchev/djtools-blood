@@ -1,0 +1,47 @@
+namespace djtools
+
+test "Engine synthetic export and read-only import preserve ordered identity and performance" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("djtools-engine")?
+        defer std.r#test.TempDir.close(move temp)?
+        let directory = temp.path()
+        let path = std.path.join(directory, "m.db")
+        let library = Library { database_uuid: .Some("fixture"), songs: [
+            Song { id: 9, title: "Light & air", path: "/generated/a.wav", length: 42.5,
+                origin_database_uuid: .Some("media-a"), origin_track_id: .Some(2), album_art_id: .Some(4),
+                cue: .Some(0.25), sample_rate: .Some(48000.0), bpm: .Some(120.0),
+                grid: [TempoMarker { start: 0.0, bpm: 120.0, beat: 0 }].to_vec(),
+                cues: [HotCue { position: 4, offset: 1.5, name: "Lift", color: "#213243" }].to_vec() },
+            Song { id: 3, title: "Second", path: "/generated/b.wav",
+                origin_database_uuid: .Some("media-b"), origin_track_id: .Some(2) }
+        ].to_vec(), artwork: [Artwork { id: 4, hash: .Some("synthetic"), data_hex: .Some("010200FF") }].to_vec(),
+            playlists: [Playlist { id: 20, name: "First", children: [
+                Playlist { name: "Nested", songs: [9i64, 3].to_vec() },
+            ].to_vec() }, Playlist { id: 4, name: "Second" }].to_vec() }
+        try { export_engine(library, path, EngineExportOptions { duration_unit: .Milliseconds })? } catch {
+            engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => assert "export: ${message}" == "",
+            _ => ?,
+        }
+        assert try { export_engine(library, path)?; false } catch { engine_library.Error.Collision { .. } => true, engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => { assert "collision: ${message}" == ""; false }, _ => ? }
+        let actual = try { import_engine(directory, EngineImportOptions { duration_unit: .Milliseconds })? } catch {
+            engine_library.Error.Sqlite { message } | engine_library.Error.Invalid { message } => { assert "import: ${message}" == ""; Library {} },
+            _ => ?,
+        }
+        assert actual.database_uuid == .Some("fixture")
+        assert actual.playlists[0].id == 20
+        assert actual.playlists[0].children[0].songs == [9i64, 3].to_vec()
+        assert actual.playlists[1].id == 4
+        let track = actual.songs[1]
+        assert track.id == 9
+        assert track.title == "Light & air"
+        assert track.length == 42.5
+        assert track.cue == .Some(0.25)
+        assert track.cues[0].color == "#213243"
+        assert track.grid[0].bpm == 120.0
+        assert actual.artwork[0].data_hex == .Some("010200FF")
+        assert try {
+            let _ = import_engine(directory, EngineImportOptions {}, audio_metadata.CancellationToken { cancelled: true })?
+            false
+        } catch { audio_metadata.Error.Cancelled => true, _ => ? }
+    }
+}

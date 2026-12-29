@@ -1,0 +1,461 @@
+namespace djtools
+
+pub struct RekordboxAttribute { pub name: str, pub value: str }
+
+pub struct RekordboxNode {
+    pub name: str
+    pub attributes: Vec<RekordboxAttribute> = []
+    pub children: Vec<RekordboxNode> = []
+}
+
+pub struct RekordboxDocument { pub root: RekordboxNode }
+
+pub fn RekordboxNode.attribute(node: RekordboxNode, name: str) -> Option<str> {
+    for field in node.attributes { if field.name == name { return .Some(field.value.clone()) } }
+    .None
+}
+
+pub fn RekordboxNode.child(node: RekordboxNode, name: str) -> Option<RekordboxNode> {
+    for item in node.children { if item.name == name { return .Some(item.clone()) } }
+    .None
+}
+
+pub fn read_rekordbox(path: str) -> RekordboxDocument
+    needs { std.sys.Fs } fails { Error, xml.Error, std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 268435456)?
+    parse_rekordbox(raw.view_of())?
+}
+
+pub fn import_rekordbox(path: str) -> Library
+    needs { std.sys.Fs } fails { Error, xml.Error, std.sys.IoError, std.Malformed } {
+    rekordbox_to_library(read_rekordbox(path)?)?
+}
+
+pub fn parse_rekordbox(source: [u8]) -> RekordboxDocument fails { Error, xml.Error, std.Malformed } {
+    if source.len > 268435456 { fail invalid("Rekordbox XML exceeds size limit") }
+    let scanner = xml.Scanner.with_options(xml.Options { max_attributes: 128, max_buffer_bytes: 268435456 })
+    let offset: u64 = if source.len >= 3 && source[0..3] == [239u8, 187, 191] { 3 } else { 0 }
+    scanner.try_push(source[offset..])?
+    scanner.finish()
+    let .Some(root) = read_xml_node(mut scanner, "", 0)? else { fail invalid("Rekordbox XML has no root") }
+    if root.name != "DJ_PLAYLISTS" { fail invalid("expected DJ_PLAYLISTS root") }
+    if read_xml_node(mut scanner, "", 0)?.is_some() { fail invalid("Rekordbox XML has multiple roots") }
+    RekordboxDocument { root: move root }
+}
+
+priv fn read_xml_node(mut scanner: xml.Scanner, closing: str, depth: u64) -> Option<RekordboxNode>
+    fails { Error, xml.Error, std.Malformed } {
+    if depth > 132 { fail invalid("Rekordbox XML nesting exceeds limit") }
+    while true {
+        match scanner.next()? {
+            .Token { token } => {
+                let node: Option<RekordboxNode> = match token.kind {
+                    .StartTag | .EmptyTag => .Some(xml_node(scanner, token)?),
+                    .EndTag => {
+                        let name = std.text.from_utf8_slice(token.qualified(scanner.buffer()))?
+                        if closing.is_empty() || name != closing { fail invalid("mismatched Rekordbox XML closing tag") }
+                        return .None
+                    },
+                    .Text | .Cdata => {
+                        let text = std.text.from_utf8_slice(token.content(scanner.buffer()))?
+                        if !text.trim().is_empty() { fail invalid("unexpected Rekordbox XML text") }
+                        .None
+                    },
+                    .Comment | .Pi => .None,
+                    .Declaration => fail invalid("Rekordbox XML declarations of DTDs or entities are unsupported"),
+                }
+                if node is .Some(opened) {
+                    let value = opened.clone()
+                    if token.kind is .StartTag {
+                        while read_xml_node(mut scanner, value.name, depth + 1)? is .Some(child) {
+                            value.children.push(move child)
+                        }
+                    }
+                    return .Some(move value)
+                }
+            },
+            .NeedMore => fail invalid("incomplete Rekordbox XML token"),
+            .Eof => {
+                if !closing.is_empty() { fail invalid("unclosed Rekordbox XML element") }
+                return .None
+            },
+        }
+    }
+    .None
+}
+
+priv fn xml_node(scanner: xml.Scanner, token: xml.Token) -> RekordboxNode fails { std.Malformed } {
+    let buf = scanner.buffer()
+    let attributes: Vec<RekordboxAttribute> = []
+    let iterator = token.attrs(buf)
+    while iterator.next(buf) is .Some(field) {
+        attributes.push(RekordboxAttribute {
+            name: std.text.from_utf8_slice(field.qualified(buf))?, value: field.value(buf),
+        })
+    }
+    RekordboxNode { name: std.text.from_utf8_slice(token.qualified(buf))?, attributes: move attributes }
+}
+
+pub fn rekordbox_to_library(document: RekordboxDocument) -> Library fails { Error } {
+    let .Some(collection) = document.root.child("COLLECTION") else { fail invalid("missing Rekordbox collection") }
+    let by_location = Map<str, i64>.new()
+    let library = Library {}
+    for node in collection.children {
+        if node.name != "TRACK" { continue }
+        let song = rekordbox_song(node)?
+        if by_location.contains(song.path) { fail invalid("duplicate Rekordbox track location") }
+        by_location.insert(song.path.clone(), song.id)
+        library.songs.push(move song)
+    }
+    if document.root.child("PLAYLISTS") is .Some(playlists) {
+        let .Some(root) = playlists.child("NODE") else { fail invalid("missing Rekordbox playlist root") }
+        if rb_int(root, "Type", 0)? != 0 { fail invalid("Rekordbox playlist root must be a folder") }
+        let next: i64 = 1
+        library.playlists = rekordbox_playlists(root.children[..], by_location, mut next, 0)?
+    }
+    library.validate()?
+    move library
+}
+
+priv fn rb_text(node: RekordboxNode, name: str) -> str { node.attribute(name).unwrap_or("") }
+
+priv fn rb_parse_int(value: str) -> i64 fails { Error } {
+    try { std.num.parse_i64(value)? } catch { _ => fail invalid("invalid Rekordbox integer") }
+}
+
+priv fn rb_int(node: RekordboxNode, name: str, fallback: i64) -> i64 fails { Error } {
+    let text = rb_text(node, name)
+    if text.is_empty() { return fallback }
+    rb_parse_int(text)?
+}
+
+priv fn rb_unsigned(node: RekordboxNode, name: str) -> u64 fails { Error } {
+    let text = rb_text(node, name)
+    if text.is_empty() { return 0 }
+    try { std.num.parse_u64(text)? } catch { _ => fail invalid("invalid Rekordbox unsigned integer") }
+}
+
+priv fn rb_u32(node: RekordboxNode, name: str) -> u32 fails { Error } {
+    let n = rb_unsigned(node, name)?
+    if n > 4294967295 { fail invalid("Rekordbox value exceeds 32 bits") }
+    n.to_u32()
+}
+
+priv fn rb_optional_number(node: RekordboxNode, name: str) -> Option<f64> fails { Error } {
+    let text = rb_text(node, name)
+    if text.is_empty() { return .None }
+    let value = try { std.num.parse_f64(text)? } catch { _ => fail invalid("invalid Rekordbox number") }
+    if !value.is_finite() { fail invalid("non-finite Rekordbox number") }
+    .Some(value)
+}
+
+priv fn rb_number(node: RekordboxNode, name: str) -> f64 fails { Error } {
+    rb_optional_number(node, name)?.unwrap_or(0.0)
+}
+
+priv fn rb_present(value: Option<str>) -> Option<str> {
+    if value is .Some(text) && !text.is_empty() { return .Some(text.clone()) }
+    .None
+}
+
+priv fn rb_path(uri: str) -> str fails { Error } {
+    let lower = std.text.lower(uri)
+    let at: u64 = if lower.starts_with("file://localhost/") { 16 } else if lower.starts_with("file:///") { 7 }
+        else { fail invalid("Rekordbox track must be a local file URL") }
+    let tail = uri[at..]
+    if tail.contains("?") || tail.contains("#") || tail.starts_with("//") {
+        fail invalid("invalid Rekordbox local file URL")
+    }
+    let decoded = try {
+        let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(tail)[..])?
+        std.text.from_utf8_slice(bytes[..])?
+    } catch { _ => fail invalid("invalid Rekordbox file URL encoding") }
+    if decoded.contains("\0") || decoded.starts_with("//") { fail invalid("invalid Rekordbox local path") }
+    move decoded
+}
+
+priv fn rb_rating(node: RekordboxNode) -> u8 fails { Error } {
+    match rb_int(node, "Rating", 0)? {
+        51 => 20, 102 => 40, 153 => 60, 204 => 80, 255 => 100,
+        value => {
+            if value >= 1 && value <= 5 { return (value * 20).to_u8() }
+            if value < 0 || value > 100 { fail invalid("invalid Rekordbox rating") }
+            value.to_u8()
+        }
+    }
+}
+
+priv fn rekordbox_song(node: RekordboxNode) -> Song fails { Error } {
+    let year = rb_u32(node, "Year")?
+    let color_value = rb_text(node, "Colour")
+    let song = Song {
+        id: rb_int(node, "TrackID", 0)?, title: rb_text(node, "Name"), artist: rb_text(node, "Artist"),
+        composer: rb_text(node, "Composer"), album: rb_text(node, "Album"), grouping: rb_text(node, "Grouping"),
+        genre: rb_text(node, "Genre"), file_type: rb_text(node, "Kind"), size: rb_unsigned(node, "Size")?,
+        length: rb_number(node, "TotalTime")?, track_number: rb_u32(node, "TrackNumber")?, disc_number: rb_u32(node, "DiscNumber")?,
+        year: if year == 0 { .None } else { .Some(year) }, bpm: rb_optional_number(node, "AverageBpm")?,
+        date_modified: rb_present(node.attribute("DateModified")), date_added: rb_present(node.attribute("DateAdded")),
+        time_last_played: rb_present(node.attribute("LastPlayed")), bitrate: rb_u32(node, "BitRate")?,
+        sample_rate: rb_optional_number(node, "SampleRate")?, comment: rb_text(node, "Comments"),
+        play_count: rb_unsigned(node, "PlayCount")?, rating: rb_rating(node)?,
+        path: rb_path(rb_text(node, "Location"))?, remixer: rb_text(node, "Remixer"), label: rb_text(node, "Label"),
+        key: parse_key(rb_text(node, "Tonality")), mix: rb_text(node, "Mix"),
+        color: if color_value.is_empty() { .None } else { .Some(rb_color(color_value)?) },
+    }
+    for item in node.children {
+        if item.name == "TEMPO" {
+            let meter = rb_text(item, "Metro")
+            if !meter.is_empty() && meter != "4/4" { fail invalid("Rekordbox tempo meter must be 4/4") }
+            song.grid.push(TempoMarker {
+                start: rb_number(item, "Inizio")?, bpm: rb_number(item, "Bpm")?, beat: rb_int(item, "Battito", 1)? - 1,
+            })
+        } else if item.name == "POSITION_MARK" {
+            rb_position(mut song, item)?
+        }
+    }
+    move song
+}
+
+priv fn rb_color(text: str) -> str fails { Error } {
+    let value = if text.starts_with("0x") || text.starts_with("0X") { text[2..].clone() }
+        else if text.starts_with("#") { text[1..].clone() } else { text.clone() }
+    let data = decode_hex(value)?
+    if data.len() != 3 { fail invalid("Rekordbox color must contain three RGB bytes") }
+    rgb(data[..])
+}
+
+priv fn rb_position(mut song: Song, item: RekordboxNode) fails { Error } {
+    let kind = rb_int(item, "Type", 0)?
+    if kind != 0 && kind != 4 { return }
+    let slot = rb_int(item, "Num", -1)?
+    if slot < -1 || slot > 254 { fail invalid("Rekordbox cue slot is out of range") }
+    let start = rb_number(item, "Start")?
+    let name = rb_text(item, "Name")
+    let color = if item.attribute("Red").is_some() {
+        let red = rb_u32(item, "Red")?
+        let green = rb_u32(item, "Green")?
+        let blue = rb_u32(item, "Blue")?
+        if red > 255 || green > 255 || blue > 255 { fail invalid("Rekordbox position mark color is out of range") }
+        rgb([red.to_u8(), green.to_u8(), blue.to_u8()][..])
+    } else { "" }
+    if kind == 0 {
+        let cue = HotCue { position: slot + 1, offset: start, name: move name, color: move color }
+        if slot >= 0 { song.cues.push(move cue) }
+        else if song.cue.is_none() && cue.name.is_empty() && cue.color.is_empty() { song.cue = .Some(start) }
+        else { song.memory_cues.push(move cue) }
+    } else {
+        let loop_marker = Loop { position: slot + 1, start, end: rb_number(item, "End")?, name: move name, color: move color, locked: false }
+        if slot >= 0 { song.loops.push(move loop_marker) } else { song.memory_loops.push(move loop_marker) }
+    }
+}
+
+priv fn rekordbox_playlists(nodes: [RekordboxNode], by_location: Map<str, i64>, mut next: i64, depth: u64)
+    -> Vec<Playlist> fails { Error } {
+    if depth > 128 { fail invalid("Rekordbox playlist hierarchy exceeds 128 levels") }
+    let playlists: Vec<Playlist> = []
+    for node in nodes {
+        if node.name != "NODE" { continue }
+        let kind = rb_int(node, "Type", 0)?
+        let key_type = rb_int(node, "KeyType", 0)?
+        if kind < 0 || kind > 1 || key_type < 0 || key_type > 1 { fail invalid("unknown Rekordbox playlist kind") }
+        let id = next
+        next = next + 1
+        let songs: Vec<i64> = []
+        for item in node.children {
+            if item.name != "TRACK" { continue }
+            let key = rb_text(item, "Key")
+            let track = if key_type == 0 { rb_parse_int(key)? } else {
+                let path = rb_path(key)?
+                let .Some(found) = by_location.get_cloned_str(path) else { fail invalid("unresolved Rekordbox playlist location") }
+                found
+            }
+            songs.push(track)
+        }
+        playlists.push(Playlist { id, name: rb_text(node, "Name"), songs: move songs,
+            children: rekordbox_playlists(node.children[..], by_location, mut next, depth + 1)? })
+    }
+    move playlists
+}
+
+pub fn rekordbox_from_library(library: Library) -> RekordboxDocument fails { Error } {
+    library.validate()?
+    let tracks: Vec<RekordboxNode> = []
+    let paths = Set<str>.new()
+    for song in library.songs {
+        let uri = rb_uri(song.path)?
+        if paths.contains(uri) { fail invalid("duplicate Rekordbox export path") }
+        paths.insert(uri.clone())
+        tracks.push(rekordbox_track_node(song, uri)?)
+    }
+    let playlists: Vec<RekordboxNode> = []
+    for playlist in library.playlists { playlists.push(rekordbox_playlist_node(playlist)) }
+    let collection = RekordboxNode {
+        name: "COLLECTION", attributes: [rb_attr("Entries", "${tracks.len()}")].to_vec(), children: move tracks,
+    }
+    let root_playlist = RekordboxNode {
+        name: "NODE", attributes: [
+            rb_attr("Type", "0"), rb_attr("Name", "ROOT"), rb_attr("Count", "${playlists.len()}"),
+        ].to_vec(), children: move playlists,
+    }
+    RekordboxDocument { root: RekordboxNode {
+        name: "DJ_PLAYLISTS", attributes: [rb_attr("Version", "1.0.0")].to_vec(),
+        children: [
+            RekordboxNode { name: "PRODUCT", attributes: [
+                rb_attr("Name", "rekordbox"), rb_attr("Version", ""), rb_attr("Company", "Pioneer DJ"),
+            ].to_vec() },
+            move collection,
+            RekordboxNode { name: "PLAYLISTS", children: [move root_playlist].to_vec() },
+        ].to_vec(),
+    } }
+}
+
+priv fn rb_uri(path: str) -> str fails { Error } {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\0") {
+        fail invalid("Rekordbox export path must be absolute and local")
+    }
+    let result = "file://localhost"
+    for segment in std.text.split(path[1..].clone(), "/") {
+        result.push("/")
+        std.url.encode_component(mut result, segment)
+    }
+    move result
+}
+
+priv fn rb_attr(name: str, value: str) -> RekordboxAttribute { RekordboxAttribute { name: name.clone(), value: value.clone() } }
+
+priv fn rb_set<T: std.Show>(mut fields: Vec<RekordboxAttribute>, name: str, value: T) {
+    fields.push(rb_attr(name, "${value}"))
+}
+
+priv fn rb_optional<T: std.Show>(mut fields: Vec<RekordboxAttribute>, name: str, value: Option<T>) {
+    if value is .Some(item) { rb_set(mut fields, name, item) }
+}
+
+priv fn rekordbox_track_node(song: Song, uri: str) -> RekordboxNode fails { Error } {
+    let fields = [
+        rb_attr("TrackID", "${song.id}"), rb_attr("Location", uri), rb_attr("Name", song.title),
+        rb_attr("Artist", song.artist), rb_attr("Composer", song.composer), rb_attr("Album", song.album),
+        rb_attr("Grouping", song.grouping), rb_attr("Genre", song.genre), rb_attr("Kind", song.file_type),
+        rb_attr("Comments", song.comment), rb_attr("Remixer", song.remixer), rb_attr("Label", song.label),
+        rb_attr("Mix", song.mix),
+    ].to_vec()
+    rb_set(mut fields, "Size", song.size)
+    rb_set(mut fields, "TotalTime", song.length)
+    rb_set(mut fields, "TrackNumber", song.track_number)
+    rb_set(mut fields, "DiscNumber", song.disc_number)
+    rb_set(mut fields, "BitRate", song.bitrate)
+    rb_set(mut fields, "PlayCount", song.play_count)
+    if song.rating > 100 { fail invalid("Rekordbox rating exceeds 100") }
+    let rating = if song.rating % 20 == 0 { song.rating.to_u16() / 20 * 51 } else { song.rating.to_u16() }
+    rb_set(mut fields, "Rating", rating)
+    rb_optional(mut fields, "Year", song.year)
+    rb_optional(mut fields, "SampleRate", song.sample_rate)
+    let bpm = song.bpm
+    if bpm.is_none() || bpm == .Some(0.0) { bpm = song.bpm_analyzed }
+    if bpm.is_none() && !song.grid.is_empty() { bpm = .Some(song.grid[0].bpm) }
+    rb_optional(mut fields, "AverageBpm", bpm)
+    rb_optional(mut fields, "DateModified", song.date_modified)
+    rb_optional(mut fields, "DateAdded", song.date_added)
+    rb_optional(mut fields, "LastPlayed", song.time_last_played)
+    if song.key is .Some(key) { rb_optional(mut fields, "Tonality", camelot_key(key)) }
+    if song.color is .Some(color) {
+        let normalized = rb_color(color)?
+        rb_set(mut fields, "Colour", "0x${normalized[1..]}")
+    }
+    let marks: Vec<RekordboxNode> = []
+    for tempo in song.grid {
+        marks.push(RekordboxNode { name: "TEMPO", attributes: [
+            rb_attr("Inizio", "${tempo.start}"), rb_attr("Bpm", "${tempo.bpm}"), rb_attr("Metro", "4/4"),
+            rb_attr("Battito", "${tempo.beat + 1}"),
+        ].to_vec() })
+    }
+    if song.cue is .Some(main) { marks.push(rb_marker_node("", 0, -1, main, .None, "")?) }
+    for cue in song.cues { marks.push(rb_marker_node(cue.name, 0, cue.position - 1, cue.offset, .None, cue.color)?) }
+    for item in song.loops { marks.push(rb_marker_node(item.name, 4, item.position - 1, item.start, .Some(item.end), item.color)?) }
+    for cue in song.memory_cues { marks.push(rb_marker_node(cue.name, 0, -1, cue.offset, .None, cue.color)?) }
+    for item in song.memory_loops { marks.push(rb_marker_node(item.name, 4, -1, item.start, .Some(item.end), item.color)?) }
+    RekordboxNode { name: "TRACK", attributes: move fields, children: move marks }
+}
+
+priv fn rb_marker_node(name: str, kind: i64, number: i64, start: f64, end: Option<f64>, color: str)
+    -> RekordboxNode fails { Error } {
+    if number > 254 { fail invalid("Rekordbox marker slot exceeds 255") }
+    let fields = [
+        rb_attr("Name", name), rb_attr("Type", "${kind}"), rb_attr("Num", "${number}"),
+        rb_attr("Start", "${start}"), rb_attr("End", "${end.unwrap_or(-1.0)}"),
+    ].to_vec()
+    if !color.is_empty() {
+        let value = rb_color(color)?
+        let bytes = decode_hex(value[1..])?
+        rb_set(mut fields, "Red", bytes[0])
+        rb_set(mut fields, "Green", bytes[1])
+        rb_set(mut fields, "Blue", bytes[2])
+    }
+    RekordboxNode { name: "POSITION_MARK", attributes: move fields }
+}
+
+priv fn rekordbox_playlist_node(playlist: Playlist) -> RekordboxNode {
+    let entries: Vec<RekordboxNode> = []
+    for id in playlist.songs {
+        entries.push(RekordboxNode { name: "TRACK", attributes: [rb_attr("Key", "${id}")].to_vec() })
+    }
+    let track_list = RekordboxNode { name: "NODE", attributes: [
+        rb_attr("Type", "1"), rb_attr("Name", playlist.name), rb_attr("KeyType", "0"),
+        rb_attr("Entries", "${entries.len()}"),
+    ].to_vec(), children: move entries }
+    if playlist.children.is_empty() { return move track_list }
+    let nodes: Vec<RekordboxNode> = []
+    if !playlist.songs.is_empty() { nodes.push(move track_list) }
+    for child in playlist.children { nodes.push(rekordbox_playlist_node(child)) }
+    RekordboxNode { name: "NODE", attributes: [
+        rb_attr("Type", "0"), rb_attr("Name", playlist.name), rb_attr("Count", "${nodes.len()}"),
+    ].to_vec(), children: move nodes }
+}
+
+pub fn rekordbox_xml(document: RekordboxDocument) -> str fails { Error, std.Malformed } {
+    if document.root.name != "DJ_PLAYLISTS" { fail invalid("expected DJ_PLAYLISTS root") }
+    let output = std.bytes.Bytes.new()
+    append_xml(mut output, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    write_xml_node(mut output, document.root, 0)?
+    output.to_str()?
+}
+
+pub fn save_rekordbox(document: RekordboxDocument, path: str)
+    needs { std.sys.Fs } fails { Error, std.Malformed, std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(rekordbox_xml(document)?)[..])?
+}
+
+priv fn append_xml(mut out: std.bytes.Bytes, value: str) { out.push_bytes(std.bytes.of_str(value)[..]) }
+
+priv fn valid_xml_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() == 0 { return false }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let lead = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 58
+        if !lead && (i == 0 || !((c >= 48 && c <= 57) || c == 45 || c == 46)) { return false }
+    }
+    true
+}
+
+priv fn write_xml_node(mut out: std.bytes.Bytes, node: RekordboxNode, depth: u64) fails { Error } {
+    if depth > 132 || !valid_xml_name(node.name) { fail invalid("invalid Rekordbox XML element name or depth") }
+    for _ in 0..depth { append_xml(mut out, "  ") }
+    append_xml(mut out, "<${node.name}")
+    let seen = Set<str>.new()
+    for field in node.attributes {
+        if !valid_xml_name(field.name) || seen.contains(field.name) { fail invalid("invalid or duplicate XML attribute name") }
+        seen.insert(field.name.clone())
+        for value in std.bytes.of_str(field.value)[..] {
+            if value < 32 && value != 9 && value != 10 && value != 13 { fail invalid("invalid XML attribute control byte") }
+        }
+        append_xml(mut out, " ${field.name}=\"")
+        xml.escape_attr(mut out, field.value)
+        append_xml(mut out, "\"")
+    }
+    if node.children.is_empty() { append_xml(mut out, "/>\n"); return }
+    append_xml(mut out, ">\n")
+    for child in node.children { write_xml_node(mut out, child, depth + 1)? }
+    for _ in 0..depth { append_xml(mut out, "  ") }
+    append_xml(mut out, "</${node.name}>\n")
+}

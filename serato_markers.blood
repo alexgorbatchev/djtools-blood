@@ -1,0 +1,150 @@
+namespace djtools
+
+pub struct SeratoMarkerEntry { pub kind: str, pub data: Vec<u8> }
+
+pub struct SeratoMarkers {
+    pub cues: Vec<HotCue> = []
+    pub loops: Vec<Loop> = []
+    pub color: Option<str> = .None
+    pub beat_grid_locked: Option<bool> = .None
+    pub unknown: Vec<SeratoMarkerEntry> = []
+}
+
+priv fn serato_utf8(data: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(data)? } catch { _ => fail invalid("invalid UTF-8 in Serato metadata") }
+}
+
+priv fn serato_nul(data: [u8], from: u64) -> u64 fails { Error } {
+    for i in from..data.len { if data[i] == 0 { return i } }
+    fail invalid("missing Serato metadata terminator")
+}
+
+priv fn serato_marker_name(data: [u8], from: u64) -> str fails { Error } {
+    let end = serato_nul(data, from)?
+    for byte in data[(end+1)..] { if byte != 0 { fail invalid("unexpected bytes after Serato marker name") } }
+    serato_utf8(data[from..end])?
+}
+
+pub fn parse_serato_markers2(data: [u8]) -> SeratoMarkers fails { Error } {
+    if data.len < 2 || data.len > 16777216 || data[0] != 1 || data[1] != 1 {
+        fail invalid("invalid Serato Markers2 header or size")
+    }
+    let encoded = std.bytes.Bytes.new()
+    for byte in data[2..] {
+        if byte == 0 { break }
+        if byte != 32 && (byte < 9 || byte > 13) { encoded.push_byte(byte) }
+    }
+    if encoded.len() % 4 == 1 { encoded.push_byte(65) }
+    while encoded.len() % 4 != 0 { encoded.push_byte(61) }
+    let raw = try { std.enc.base64_decode_vec(encoded.view_of(), .Standard)? } catch {
+        std.Malformed => fail invalid("invalid Serato Markers2 base64 payload"),
+    }
+    if raw.len() < 3 || raw[0] != 1 || raw[1] != 1 { fail invalid("invalid decoded Serato Markers2 header") }
+    let output = SeratoMarkers {}
+    let at: u64 = 2
+    while true {
+        let tag_end = serato_nul(raw[..], at)?
+        if tag_end == at { break }
+        let entry_at = tag_end + 5
+        if entry_at > raw.len() { fail invalid("truncated Serato marker entry header") }
+        let end = entry_at + std.bytes.load_u32_be(raw[..], tag_end + 1).to_u64()
+        if end > raw.len() { fail invalid("truncated Serato marker entry") }
+        let tag = serato_utf8(raw[at..tag_end])?
+        let body = raw[entry_at..end]
+        match tag {
+            "CUE" => {
+                if body.len < 13 || body[1] == 255 { fail invalid("invalid Serato cue entry") }
+                output.cues.push(HotCue {
+                    position: body[1].to_i64() + 1, offset: std.bytes.load_u32_be(body, 2).to_f64() / 1000.0,
+                    name: serato_marker_name(body, 12)?, color: rgb(body[7..10]),
+                })
+            },
+            "LOOP" => {
+                if body.len < 21 || body[1] == 255 { fail invalid("invalid Serato loop entry") }
+                output.loops.push(Loop {
+                    position: body[1].to_i64() + 1, start: std.bytes.load_u32_be(body, 2).to_f64() / 1000.0,
+                    end: std.bytes.load_u32_be(body, 6).to_f64() / 1000.0, name: serato_marker_name(body, 20)?,
+                    color: rgb(body[15..18]), locked: body[19] != 0,
+                })
+            },
+            "COLOR" => {
+                if body.len != 4 { fail invalid("invalid Serato color size") }
+                output.color = .Some(rgb(body[1..4]))
+            },
+            "BPMLOCK" => {
+                if body.len != 1 { fail invalid("invalid Serato BPM lock size") }
+                output.beat_grid_locked = .Some(body[0] != 0)
+            },
+            _ => output.unknown.push(SeratoMarkerEntry { kind: move tag, data: body.to_vec() }),
+        }
+        at = end
+    }
+    for byte in raw[at..] { if byte != 0 { fail invalid("unexpected bytes after Serato Markers2 terminator") } }
+    validate_cues(output.cues[..], false)?
+    validate_loops(output.loops[..], false)?
+    move output
+}
+
+priv fn serato_unpack(data: [u8]) -> [u8; 3] {
+    [
+        ((data[1] & 127) >> 2) | ((data[0] & 7) << 5),
+        ((data[2] & 127) >> 1) | ((data[1] & 3) << 6),
+        (data[3] & 127) | ((data[2] & 1) << 7),
+    ]
+}
+
+priv fn serato_legacy_position(bytes: [u8]) -> f64 {
+    let value = serato_unpack(bytes)
+    (value[0].to_u32() * 65536 + value[1].to_u32() * 256 + value[2].to_u32()).to_f64() / 1000.0
+}
+
+pub fn parse_serato_legacy_markers(data: [u8]) -> SeratoMarkers fails { Error } {
+    if data.len != 318 || data[0] != 2 || data[1] != 5 || std.bytes.load_u32_be(data, 2) != 14 {
+        fail invalid("invalid Serato legacy marker header or size")
+    }
+    let output = SeratoMarkers { color: .Some(rgb(serato_unpack(data[314..318])[..])) }
+    for i in 0u64..14 {
+        let at = 6 + i * 22
+        let entry = data[at..(at + 22)]
+        let expected = if i < 5 { 1 } else { 3 }
+        if entry[20] != expected || !(entry[0] == 0 || entry[0] == 127) || !(entry[5] == 0 || entry[5] == 127) {
+            fail invalid("invalid Serato legacy marker flags")
+        }
+        if entry[0] == 127 { continue }
+        let start = serato_legacy_position(entry[1..5])
+        let color = rgb(serato_unpack(entry[16..20])[..])
+        if i < 5 {
+            output.cues.push(HotCue { position: i.to_i64() + 1, offset: start, name: "", color: move color })
+        } else {
+            if entry[5] == 127 { fail invalid("Serato legacy loop is missing an end") }
+            output.loops.push(Loop { position: i.to_i64() - 4, start, end: serato_legacy_position(entry[6..10]),
+                name: "", color: move color, locked: entry[21] != 0 })
+        }
+    }
+    validate_loops(output.loops[..], false)?
+    move output
+}
+
+pub fn merge_serato_legacy(markers: SeratoMarkers, legacy: SeratoMarkers) -> SeratoMarkers {
+    let result = markers.clone()
+    result.cues.retain(|cue| cue.position > 5)
+    result.loops.retain(|item| item.position > 9)
+    let cue_names = Map<i64, str>.new()
+    let loop_names = Map<i64, str>.new()
+    for cue in markers.cues { cue_names.insert(cue.position, cue.name.clone()) }
+    for item in markers.loops { loop_names.insert(item.position, item.name.clone()) }
+    for cue in legacy.cues {
+        let item = cue.clone()
+        item.name = cue_names.get_cloned(cue.position).unwrap_or("")
+        result.cues.push(move item)
+    }
+    for saved in legacy.loops {
+        let item = saved.clone()
+        item.name = loop_names.get_cloned(saved.position).unwrap_or("")
+        result.loops.push(move item)
+    }
+    result.cues.sort_by_key(|cue| cue.position)
+    result.loops.sort_by_key(|item| item.position)
+    if legacy.color.is_some() { result.color = legacy.color.clone() }
+    move result
+}

@@ -1,0 +1,149 @@
+namespace djtools
+
+test "Serato crate and GEOB decoders preserve synthetic UTF-16 paths and marker positions" {
+    let value = SeratoCrate { version: "1.0/8.0", paths: ["/generated/Écho 🪘.wav", "/generated/b.wav"].to_vec() }
+    let data = encode_serato_crate(value)?
+    let restored = decode_serato_crate(data[..])?
+    assert restored.paths == value.paths
+    assert restored.version == value.version
+    assert try { let _ = decode_serato_crate(data[..(data.len() - 1)])?; false } catch { Error.Invalid { .. } => true }
+    let markers = fixture_serato_markers()
+    let parsed = parse_serato_markers2(markers.view_of())?
+    assert parsed.cues[0].position == 2
+    assert parsed.cues[0].offset == 1.25
+    assert parsed.cues[0].color == "#112233"
+    assert parsed.cues[0].name == "Drop"
+    assert parsed.loops[0].start == 2.0
+    assert parsed.loops[0].end == 4.5
+    assert parsed.loops[0].locked
+    assert parsed.beat_grid_locked == .Some(true)
+    assert parsed.unknown[0].data == [42u8, 43].to_vec()
+    let frame = fixture_serato_frame(markers.view_of())
+    let header = fixture_serato_header(frame.len())
+    let objects = decode_serato_geobs(header.view_of(), frame.view_of())?
+    assert objects[0].descriptor == "Serato Markers2"
+    assert objects[0].mime_type == .Some("application/octet-stream")
+    assert objects[0].data == markers.view_of().to_vec()
+    assert try {
+        let _ = decode_serato_geobs(header.view_of(), frame.view_of()[..(frame.len()-1)])?
+        false
+    } catch { Error.Invalid { .. } => true }
+    let bytes: Vec<u8> = []
+    for _ in 0u64..318 { bytes.push(0u8) }
+    bytes[0] = 2
+    bytes[1] = 5
+    bytes[5] = 14
+    for i in 0u64..14 {
+        let at = 6 + i * 22
+        bytes[at] = 127
+        bytes[at + 20] = if i < 5 { 1 } else { 3 }
+    }
+    bytes[28] = 0
+    bytes[31] = 32
+    let legacy = parse_serato_legacy_markers(bytes[..])?
+    let merged = merge_serato_legacy(parsed, legacy)
+    assert merged.cues[0].name == "Drop"
+    assert merged.cues[0].offset == 4.096
+    assert merged.loops.is_empty()
+}
+
+test "Serato import probes generated silence and preserves missing crate entries" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("djtools-serato")?
+        defer std.r#test.TempDir.close(move temp)?
+        let base = temp.path()
+        let crates = std.path.join(base, "Subcrates")
+        std.sys.Fs.create_dir_mode(crates, 0o700)?
+        let media = std.sys.Fs.resolve(base)?
+        let track = std.path.join(media, "Generated α.wav")
+        let missing = std.path.join(media, "Missing.wav")
+        let markers = fixture_serato_markers()
+        let frame = fixture_serato_frame(markers.view_of())
+        let header = fixture_serato_header(frame.len())
+        let wav = fixture_silent_wav(header.view_of(), frame.view_of())
+        std.sys.Fs.write_atomic(track, wav.view_of())?
+        save_serato_crate(SeratoCrate { paths: [track.clone(), missing.clone()].to_vec() }, std.path.join(crates, "A.crate"))?
+        save_serato_crate(SeratoCrate { paths: [missing.clone(), track.clone()].to_vec() }, std.path.join(crates, "B.crate"))?
+        let report = import_serato(base, SeratoImportOptions { media_root: .Some(media) })?
+        assert report.warnings.len() == 1
+        assert report.warnings[0].path == missing
+        assert report.library.songs[0].title == "Generated α"
+        assert report.library.songs[0].sample_rate == .Some(8000.0)
+        assert report.library.songs[0].cues[0].name == "Drop"
+        assert report.library.songs[1].title == "Missing"
+        assert report.library.playlists[0].songs == [1i64, 2].to_vec()
+        assert report.library.playlists[1].songs == [2i64, 1].to_vec()
+        let redacted = import_serato(base)?
+        assert redacted.warnings.len() == 2
+        assert redacted.library.songs[0].cues.is_empty()
+    }
+}
+
+priv fn fixture_serato_markers() -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes([1u8, 1][..])
+    append_xml(mut data, "CUE\0")
+    data.push_u32_be(17)
+    data.push_bytes([0u8, 1, 0, 0, 4, 226, 0, 17, 34, 51, 0, 0][..])
+    append_xml(mut data, "Drop\0")
+    append_xml(mut data, "LOOP\0")
+    data.push_u32_be(24)
+    data.push_bytes([0u8, 1, 0, 0, 7, 208, 0, 0, 17, 148, 0, 0, 0, 0, 0, 68, 85, 102, 0, 1][..])
+    append_xml(mut data, "Arc\0")
+    append_xml(mut data, "BPMLOCK\0")
+    data.push_u32_be(1)
+    data.push_byte(1)
+    append_xml(mut data, "OTHER\0")
+    data.push_u32_be(2)
+    data.push_bytes([42u8, 43][..])
+    data.push_byte(0)
+    let encoded = std.bytes.Bytes.new()
+    encoded.push_bytes([1u8, 1][..])
+    append_xml(mut encoded, std.enc.base64_str(data.view_of(), .StandardNoPad))
+    move encoded
+}
+
+priv fn fixture_serato_frame(markers: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(3)
+    append_xml(mut body, "application/octet-stream\0\0Serato Markers2\0")
+    body.push_bytes(markers)
+    let frame = std.bytes.Bytes.new()
+    append_xml(mut frame, "GEOB")
+    frame.push_u32_be(body.len().to_u32())
+    frame.push_bytes([0u8, 0][..])
+    frame.push_bytes(body.view_of())
+    move frame
+}
+
+priv fn fixture_serato_header(frame_length: u64) -> std.bytes.Bytes {
+    let header = std.bytes.Bytes.new()
+    header.push_bytes([73u8, 68, 51, 3, 0, 0][..])
+    for shift in [21u64, 14, 7, 0] { header.push_byte(((frame_length >> shift) & 127).to_u8()) }
+    move header
+}
+
+priv fn fixture_silent_wav(header: [u8], frames: [u8]) -> std.bytes.Bytes {
+    let tag_length = header.len + frames.len
+    let padding = tag_length % 2
+    let output = std.bytes.Bytes.new()
+    append_xml(mut output, "RIFF")
+    output.push_u32_le((36 + 16000 + 8 + tag_length + padding).to_u32())
+    append_xml(mut output, "WAVEfmt ")
+    output.push_u32_le(16)
+    output.push_u16_le(1)
+    output.push_u16_le(1)
+    output.push_u32_le(8000)
+    output.push_u32_le(16000)
+    output.push_u16_le(2)
+    output.push_u16_le(16)
+    append_xml(mut output, "data")
+    output.push_u32_le(16000)
+    for _ in 0u64..16000 { output.push_byte(0) }
+    append_xml(mut output, "id3 ")
+    output.push_u32_le(tag_length.to_u32())
+    output.push_bytes(header)
+    output.push_bytes(frames)
+    if padding != 0 { output.push_byte(0) }
+    move output
+}

@@ -1,0 +1,253 @@
+namespace djtools
+
+pub struct SeratoGeob {
+    pub descriptor: str
+    pub mime_type: Option<str>
+    pub filename: Option<str>
+    pub data: Vec<u8>
+    pub frame: Vec<u8>
+}
+
+pub struct SeratoExtractedSong {
+    pub song: Song
+    pub objects: Vec<SeratoGeob>
+    pub markers: SeratoMarkers
+}
+
+pub struct SeratoImportOptions {
+    pub media_root: Option<str> = .None
+    pub tools: audio_metadata.Tools = audio_metadata.Tools {}
+}
+
+pub struct SeratoImportWarning { pub path: str, pub message: str }
+pub struct SeratoImportReport { pub library: Library, pub warnings: Vec<SeratoImportWarning> }
+
+pub fn import_serato(base: str, options: SeratoImportOptions = SeratoImportOptions {},
+    token: audio_metadata.CancellationToken = audio_metadata.CancellationToken {}) -> SeratoImportReport
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, audio_metadata.Error } {
+    audio_metadata.check_cancel(token)?
+    let crates = extract_serato_crates(base)?
+    let library = Library {}
+    let warnings: Vec<SeratoImportWarning> = []
+    let seen = Map<str, i64>.new()
+    let root: Option<str> = if options.media_root is .Some(path) {
+        let resolved = std.sys.Fs.resolve(path)?
+        if std.sys.Fs.lstat(resolved)?.kind != .Dir { fail invalid("Serato media root must be a directory") }
+        .Some(if resolved.ends_with("/") { resolved.clone() } else { "${resolved}/" })
+    } else { .None }
+    for i in 0..crates.len() {
+        audio_metadata.check_cancel(token)?
+        let crate_item = crates[i]
+        let playlist = Playlist { id: i.to_i64() + 1, name: crate_item.name.clone() }
+        for path in crate_item.paths {
+            audio_metadata.check_cancel(token)?
+            if seen.get_cloned_str(path) is .Some(id) { playlist.songs.push(id); continue }
+            let id = library.songs.len().to_i64() + 1
+            let item = try { serato_authorized_song(path, root, options.tools, token)?.song.clone() } catch {
+                audio_metadata.Error.Cancelled => fail audio_metadata.Error.Cancelled,
+                Error.Invalid { message } => serato_fallback(path, message, mut warnings),
+                audio_metadata.Error.Invalid { message } | audio_metadata.Error.Tool { message } =>
+                    serato_fallback(path, message, mut warnings),
+                std.sys.IoError { kind: .NotFound, .. } => serato_fallback(path, "local audio file is missing", mut warnings),
+                std.sys.IoError { kind, .. } => serato_fallback(path, "could not read local audio (${kind})", mut warnings),
+                _ => ?,
+            }
+            item.id = id
+            item.path = path.clone()
+            library.songs.push(move item)
+            seen.insert(path.clone(), id)
+            playlist.songs.push(id)
+        }
+        library.playlists.push(move playlist)
+    }
+    library.validate()?
+    SeratoImportReport { library: move library, warnings: move warnings }
+}
+
+priv fn serato_authorized_song(path: str, root: Option<str>, tools: audio_metadata.Tools,
+    token: audio_metadata.CancellationToken) -> SeratoExtractedSong
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, audio_metadata.Error } {
+    let .Some(prefix) = root else { fail invalid("a media root is required to inspect crate audio") }
+    let resolved = std.sys.Fs.resolve(path)?
+    if !resolved.starts_with(prefix) { fail invalid("Serato audio path is outside the authorized media root") }
+    extract_serato_song(resolved, tools, token)?
+}
+
+priv fn serato_fallback(path: str, message: str, mut warnings: Vec<SeratoImportWarning>) -> Song {
+    warnings.push(SeratoImportWarning { path: path.clone(), message: message.clone() })
+    let (title, extension) = serato_basename(path)
+    Song { id: 0, path: path.clone(), title: move title, file_type: move extension }
+}
+
+priv fn serato_basename(path: str) -> (str, str) {
+    let .Some(filename) = std.path.file_name_view(path) else { return ("", "") }
+    let name = filename.to_owned()
+    let extension = std.path.extension_view(path)
+    if extension is .Some(suffix) && !suffix.is_empty() && name.len() > suffix.len() + 1 {
+        return (name[..(name.len() - suffix.len() - 1)].clone(), suffix.to_owned())
+    }
+    (move name, "")
+}
+
+pub fn extract_serato_song(path: str, tools: audio_metadata.Tools = audio_metadata.Tools {},
+    token: audio_metadata.CancellationToken = audio_metadata.CancellationToken {}) -> SeratoExtractedSong
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, audio_metadata.Error } {
+    audio_metadata.check_cancel(token)?
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .File { fail invalid("expected regular local Serato audio file") }
+    let (title, extension) = serato_basename(path)
+    let suffix = std.text.lower(extension)
+    if !(suffix == "mp3" || suffix == "wav" || suffix == "wave" || suffix == "aiff" || suffix == "aif"
+        || suffix == "flac" || suffix == "ogg" || suffix == "opus" || suffix == "m4a" || suffix == "aac") {
+        fail invalid("unsupported local Serato audio type")
+    }
+    let objects = read_serato_geobs(path, info.len)?
+    let metadata = audio_metadata.inspect(tools, path, token)?
+    let markers = SeratoMarkers {}
+    let legacy: Option<SeratoMarkers> = .None
+    for object in objects {
+        if object.descriptor == "Serato Markers2" { markers = parse_serato_markers2(object.data[..])? }
+        if object.descriptor == "Serato Markers_" { legacy = .Some(parse_serato_legacy_markers(object.data[..])?) }
+    }
+    if legacy is .Some(previous) { markers = merge_serato_legacy(markers, previous) }
+    let track = Song {
+        id: 0, path: path.clone(), title: if metadata.title.is_empty() { title.clone() } else { metadata.title.clone() },
+        artist: metadata.artist.clone(), composer: metadata.composer.clone(), album: metadata.album.clone(),
+        genre: metadata.genre.clone(), file_type: move extension, size: info.len, length: metadata.duration_seconds,
+        track_number: serato_tag_number(metadata.tags, "track"), disc_number: serato_tag_number(metadata.tags, "disc"),
+        year: metadata.year, bpm: metadata.bpm, bitrate: metadata.bit_rate_kbps, comment: metadata.comment.clone(),
+        sample_rate: if metadata.sample_rate_hz == 0 { .None } else { .Some(metadata.sample_rate_hz.to_f64()) },
+        key: parse_key(metadata.tags.get_cloned_str("initial_key").unwrap_or(metadata.tags.get_cloned_str("tkey").unwrap_or(""))),
+        label: metadata.label.clone(), remixer: metadata.remixer.clone(), cues: markers.cues.clone(),
+        loops: markers.loops.clone(), color: markers.color.clone(), is_beat_grid_locked: markers.beat_grid_locked.unwrap_or(false),
+    }
+    validate_song(track)?
+    objects.sort_by_key(|item| item.descriptor.clone())
+    audio_metadata.check_cancel(token)?
+    SeratoExtractedSong { song: move track, objects: move objects, markers: move markers }
+}
+
+priv fn serato_tag_number(tags: Map<str, str>, key: str) -> u32 {
+    let .Some(value) = tags.get_cloned_str(key) else { return 0 }
+    let pieces = std.text.splitn(value, "/", 2)
+    if pieces.is_empty() { return 0 }
+    try { std.num.parse_u32(pieces[0].trim())? } catch { std.Malformed | std.Overflow => 0 }
+}
+
+priv fn read_serato_geobs(path: str, size: u64) -> Vec<SeratoGeob>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if size < 10 { return [] }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, 12))?
+    if header[0..3] == [73u8, 68, 51] { return read_serato_id3(fd, 0, size)? }
+    if header.len() != 12 { return [] }
+    let signature = std.text.from_utf8_lossy(header[0..4])
+    let kind = std.text.from_utf8_lossy(header[8..12])
+    let little = signature == "RIFF" && kind == "WAVE"
+    if !little && !(signature == "FORM" && (kind == "AIFF" || kind == "AIFC")) { return [] }
+    let offset: u64 = 12
+    while offset + 8 <= size {
+        let chunk = std.sys.Fs.read_exact_at(fd, offset, 8)?
+        let name = std.text.from_utf8_lossy(chunk[0..4])
+        let length = if little { std.bytes.load_u32_le(chunk[..], 4) } else { std.bytes.load_u32_be(chunk[..], 4) }
+        let bytes = length.to_u64()
+        if bytes > size - offset - 8 { fail invalid("truncated audio container chunk") }
+        if name == "ID3 " || name == "id3 " { return read_serato_id3(fd, offset + 8, bytes)? }
+        offset = offset + 8 + bytes + (bytes % 2)
+    }
+    []
+}
+
+priv fn read_serato_id3(fd: std.os.Fd, offset: u64, available: u64) -> Vec<SeratoGeob>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if available < 10 { fail invalid("truncated ID3 tag") }
+    let header = std.sys.Fs.read_exact_at(fd, offset, 10)?
+    if header[0..3] != [73u8, 68, 51] { fail invalid("invalid ID3 tag header") }
+    let length = id3_synchsafe(header[6..10])?.to_u64()
+    if length > 16777216 || length > available - 10 { fail invalid("ID3 tag is oversized or truncated") }
+    let frames = std.sys.Fs.read_exact_at(fd, offset + 10, length)?
+    decode_serato_geobs(header[..], frames[..])?
+}
+
+priv fn id3_synchsafe(data: [u8]) -> u32 fails { Error } {
+    let value: u32 = 0
+    for byte in data {
+        if byte > 127 { fail invalid("invalid ID3 synchsafe length") }
+        value = (value << 7) | byte.to_u32()
+    }
+    value
+}
+
+pub fn decode_serato_geobs(header: [u8], frames: [u8]) -> Vec<SeratoGeob> fails { Error } {
+    if header.len != 10 || header[0..3] != [73u8, 68, 51] || frames.len > 16777216
+        || id3_synchsafe(header[6..10])?.to_u64() != frames.len { fail invalid("invalid ID3 tag extent") }
+    let version = header[3]
+    if version != 3 && version != 4 { fail invalid("Serato ID3 extraction requires ID3v2.3 or ID3v2.4") }
+    if header[5] != 0 { fail invalid("ID3 tag flags are unsupported for Serato marker extraction") }
+    let at: u64 = 0
+    let objects: Vec<SeratoGeob> = []
+    while at < frames.len {
+        if frames[at] == 0 {
+            for byte in frames[at..] { if byte != 0 { fail invalid("invalid ID3 padding") } }
+            break
+        }
+        if frames.len - at < 10 { fail invalid("truncated ID3 frame header") }
+        let length = if version == 4 { id3_synchsafe(frames[(at + 4)..(at + 8)])? }
+            else { std.bytes.load_u32_be(frames, at + 4) }
+        let body = at + 10
+        let end = body + length.to_u64()
+        if end > frames.len { fail invalid("truncated ID3 frame body") }
+        if frames[at..(at + 4)] == [71u8, 69, 79, 66] {
+            if frames[at+9] != 0 { fail invalid("Serato GEOB frame format flags are unsupported") }
+            objects.push(read_geob(frames[body..end])?)
+        }
+        at = end
+    }
+    move objects
+}
+
+priv fn read_geob(frame: [u8]) -> SeratoGeob fails { Error } {
+    if frame.len < 4 || frame[0] > 3 { fail invalid("invalid Serato GEOB text encoding") }
+    let mime_end = serato_nul(frame, 1)?
+    let mime = id3_latin1(frame[1..mime_end])
+    let (name, about) = geob_text(frame, mime_end + 1, frame[0], false)?
+    let (descriptor, payload) = geob_text(frame, about, frame[0], geob_big_endian(frame, mime_end + 1, frame[0]))?
+    SeratoGeob {
+        descriptor: move descriptor, mime_type: if mime.is_empty() { .None } else { .Some(move mime) },
+        filename: if name.is_empty() { .None } else { .Some(move name) }, data: frame[payload..].to_vec(), frame: frame.to_vec(),
+    }
+}
+
+priv fn geob_big_endian(frame: [u8], at: u64, encoding: u8) -> bool {
+    encoding == 1 && at + 2 <= frame.len && frame[at] == 254 && frame[at + 1] == 255
+}
+
+priv fn geob_text(frame: [u8], at: u64, encoding: u8, default_big: bool) -> (str, u64) fails { Error } {
+    if encoding == 0 || encoding == 3 {
+        let end = serato_nul(frame, at)?
+        let text = if encoding == 0 { id3_latin1(frame[at..end]) } else { serato_utf8(frame[at..end])? }
+        return (move text, end + 1)
+    }
+    let start = at
+    let little = encoding == 1 && !default_big
+    if encoding == 1 && at + 2 <= frame.len {
+        let bom = std.bytes.load_u16_be(frame, at)
+        if bom == 65279 || bom == 65534 {
+            little = bom == 65534
+            start = at + 2
+        }
+    }
+    let end = start
+    while end + 2 <= frame.len {
+        if frame[end] == 0 && frame[end+1] == 0 { return (decode_utf16(frame[start..end], little)?, end + 2) }
+        end = end + 2
+    }
+    fail invalid("missing Serato GEOB UTF-16 terminator")
+}
+
+priv fn id3_latin1(data: [u8]) -> str {
+    let text = ""
+    for byte in data { std.text.push_char(mut text, std.text.Char(byte.to_u32())) }
+    move text
+}
