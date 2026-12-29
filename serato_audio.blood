@@ -110,6 +110,8 @@ pub fn extract_serato_song(path: str, tools: audio_metadata.Tools = audio_metada
         if object.descriptor == "Serato Markers_" { legacy = .Some(parse_serato_legacy_markers(object.data[..])?) }
     }
     if legacy is .Some(previous) { markers = merge_serato_legacy(markers, previous) }
+    let initial_key = metadata.tags.get_cloned_str("initial_key").unwrap_or(
+        metadata.tags.get_cloned_str("tkey").unwrap_or(metadata.tags.get_cloned_str("initialkey").unwrap_or("")))
     let track = Song {
         id: 0, path: path.clone(), title: if metadata.title.is_empty() { title.clone() } else { metadata.title.clone() },
         artist: metadata.artist.clone(), composer: metadata.composer.clone(), album: metadata.album.clone(),
@@ -117,7 +119,7 @@ pub fn extract_serato_song(path: str, tools: audio_metadata.Tools = audio_metada
         track_number: serato_tag_number(metadata.tags, "track"), disc_number: serato_tag_number(metadata.tags, "disc"),
         year: metadata.year, bpm: metadata.bpm, bitrate: metadata.bit_rate_kbps, comment: metadata.comment.clone(),
         sample_rate: if metadata.sample_rate_hz == 0 { .None } else { .Some(metadata.sample_rate_hz.to_f64()) },
-        key: parse_key(metadata.tags.get_cloned_str("initial_key").unwrap_or(metadata.tags.get_cloned_str("tkey").unwrap_or(""))),
+        key: parse_key(initial_key),
         label: metadata.label.clone(), remixer: metadata.remixer.clone(), cues: markers.cues.clone(),
         loops: markers.loops.clone(), color: markers.color.clone(), is_beat_grid_locked: markers.beat_grid_locked.unwrap_or(false),
     }

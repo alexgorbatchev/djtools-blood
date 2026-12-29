@@ -79,6 +79,21 @@ test "Serato import probes generated silence and preserves missing crate entries
     }
 }
 
+test "Serato extraction reads the FLAC INITIALKEY tag" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("djtools-serato-key")?
+        defer std.r#test.TempDir.close(move temp)?
+        let track = std.path.join(temp.path(), "Generated Key.flac")
+        // 10 ms of FFmpeg anullsrc with INITIALKEY=Am and no metadata padding.
+        let encoded = std.bytes.of_str("ZkxhQwAAACIAUABQAAAMAAAMAfQA8AAAAFDLQV4FuFvjFJSuG8IzvrWLhAAAHwYAAABmZm1wZWcBAAAADQAAAElOSVRJQUxLRVk9QW3/+GQIAE8JAAAAfKc=")
+        let flac = std.enc.base64_decode_vec(encoded[..], .Standard)?
+        std.sys.Fs.write_atomic(track, flac[..])?
+        let extracted = extract_serato_song(track)?
+        assert extracted.song.key == parse_key("Am")
+        assert camelot_key(extracted.song.key.unwrap_or(KEY_NONE)) == .Some("8A")
+    }
+}
+
 priv fn fixture_serato_markers() -> std.bytes.Bytes {
     let data = std.bytes.Bytes.new()
     data.push_bytes([1u8, 1][..])
