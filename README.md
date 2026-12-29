@@ -27,7 +27,7 @@ Package {
     deps: [
         Dep { name: "djtools", source: .Git {
             url: "https://github.com/alexgorbatchev/djtools-blood.git",
-            rev: "a3de402c0863bb38dbca1a902387e88f7a73d757",
+            rev: "2c2e0a0a2f9fccb7cec8bd858b7e1aea36ccdcf6",
         }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
     ]
     grants: [
@@ -40,6 +40,6 @@ Package {
 }
 ```
 
-Generate `package.lock` with `blood pkg lock`, then run `blood --frozen pkg fetch` and `blood --frozen check`. This revision pins [Engine Library](https://github.com/alexgorbatchev/engine-library-blood/tree/7768d42968abb3131661845c77e025e2c3f51c91) and shares the [same Audio Metadata revision](https://github.com/alexgorbatchev/audio-metadata-blood/tree/498c2796b3be6590ec7f1fde16648a5d554c3db4) with it.
+Generate `package.lock` with `blood pkg lock`, then run `blood --frozen pkg fetch` and `blood --frozen check`. This revision pins [Engine Library](https://github.com/alexgorbatchev/engine-library-blood/tree/ea75598b33a37bb1b3f4dd621b7cc76b402b40ee) and shares the [same Audio Metadata revision](https://github.com/alexgorbatchev/audio-metadata-blood/tree/498c2796b3be6590ec7f1fde16648a5d554c3db4) with it.
 
 [MIT](LICENSE).
