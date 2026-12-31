@@ -1,0 +1,852 @@
+namespace djtools
+
+// The Rust crate reads audio properties and tags with lofty. This reproduces what it records for
+// duration, bitrate, comment, BPM and key, including the quirks of lofty 0.26: a file has one
+// primary tag, and fields that tag lacks are not filled from another.
+
+priv struct LibraryTags {
+    /// Unset for formats whose properties stay as probed.
+    measured: bool = true
+    duration_ms: u64 = 0
+    bitrate: u32 = 0
+    comment: Option<str> = .None
+    bpm: Option<str> = .None
+    integer_bpm: Option<str> = .None
+    key: Option<str> = .None
+}
+
+priv fn at_is(data: [u8], at: u64, marker: str) -> bool {
+    let size = marker.len()
+    if at + size > data.len || at + size < at { return false }
+    for i in 0..size {
+        if data[at + i] != marker.byte(i) { return false }
+    }
+    true
+}
+
+priv fn be32(data: [u8], at: u64) -> u64 { std.bytes.load_u32_be(data, at).to_u64() }
+priv fn le32(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data, at).to_u64() }
+priv fn be16(data: [u8], at: u64) -> u64 { (data[at].to_u64() << 8) | data[at + 1].to_u64() }
+priv fn be64(data: [u8], at: u64) -> u64 { (be32(data, at) << 32) | be32(data, at + 4) }
+priv fn le64(data: [u8], at: u64) -> u64 { (le32(data, at + 4) << 32) | le32(data, at) }
+
+/// lofty stores bitrates in 32 bits.
+priv fn narrow(value: u64) -> u32 { std.num.min(value, std.u32.MAX.to_u64()).to_u32() }
+
+priv fn rounded(value: u64, divisor: u64) -> u64 { (value + divisor / 2) / divisor }
+
+priv fn set_once(mut slot: Option<str>, value: str) {
+    if slot.is_none() { slot = .Some(value.clone()) }
+}
+
+/// `None` when the content is not a format read here, so the probed values stand.
+priv fn read_library_tags(data: [u8], suffix: str) -> Option<LibraryTags> {
+    let start = id3v2_end(data)
+    if at_is(data, start, "fLaC") { return flac_tags(data, start) }
+    if at_is(data, 0, "OggS") { return ogg_tags(data) }
+    if at_is(data, 0, "RIFF") && at_is(data, 8, "WAVE") { return wav_tags(data) }
+    if at_is(data, 0, "FORM") && (at_is(data, 8, "AIFF") || at_is(data, 8, "AIFC")) { return aiff_tags(data) }
+    if at_is(data, 4, "ftyp") { return mp4_tags(data) }
+    if at_is(data, start, "wvpk") || at_is(data, start, "MAC ") || at_is(data, start, "MPCK")
+        || at_is(data, start, "MP+") { return .Some(ape_tags(data)) }
+    if start + 1 < data.len && data[start] == 0xff && (data[start + 1] & 0xf6) == 0xf0 { return aac_tags(data) }
+    let mpeg_sync = start + 1 < data.len && data[start] == 0xff && (data[start + 1] & 0xe0) == 0xe0
+    if mpeg_sync || suffix == "mp3" || suffix == "mp2" || suffix == "mp1" { return mpeg_tags(data) }
+    .None
+}
+
+// ID3
+
+priv fn id3_size(data: [u8], at: u64) -> u64 {
+    let value = 0u64
+    for i in 0..4u64 { value = (value << 7) | (data[at + i] & 0x7f).to_u64() }
+    value
+}
+
+/// The offset after every ID3v2 tag at the start of the file.
+priv fn id3v2_end(data: [u8]) -> u64 {
+    let at = 0u64
+    while at + 10 <= data.len && at_is(data, at, "ID3") {
+        let footer = if (data[at + 5] & 0x10) != 0 { 10u64 } else { 0u64 }
+        at += 10 + id3_size(data, at + 6) + footer
+    }
+    std.num.min(at, data.len)
+}
+
+priv fn deunsynchronize(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len)
+    let previous = 0u8
+    for byte in data {
+        if !(previous == 0xff && byte == 0) { out.push(byte) }
+        previous = byte
+    }
+    move out
+}
+
+/// Text in an ID3v2 encoding. UTF-16 without a mark of its own reuses `big_endian`.
+priv fn id3_text(data: [u8], encoding: u8, big_endian: bool) -> str {
+    if encoding == 0 { return id3_latin1(data) }
+    if encoding == 3 { return std.text.from_utf8_lossy(data) }
+    let at = 0u64
+    let big = big_endian || encoding == 2
+    if data.len >= 2 && data[0] == 0xff && data[1] == 0xfe { at = 2; big = false }
+    if data.len >= 2 && data[0] == 0xfe && data[1] == 0xff { at = 2; big = true }
+    let units: Vec<u16> = []
+    while at + 1 < data.len {
+        let high = if big { data[at] } else { data[at + 1] }
+        let low = if big { data[at + 1] } else { data[at] }
+        units.push((high.to_u16() << 8) | low.to_u16())
+        at += 2
+    }
+    // An unpaired surrogate leaves the field empty, as an undecodable frame does.
+    std.sys.utf16_to_utf8(units) ?? ""
+}
+
+/// The offset of the terminator that ends a string starting at `from`, and the offset after it.
+priv fn id3_terminator(data: [u8], from: u64, encoding: u8) -> (u64, u64) {
+    let wide = encoding == 1 || encoding == 2
+    let at = from
+    while at < data.len {
+        if data[at] == 0 {
+            if !wide { return (at, at + 1) }
+            if at + 1 < data.len && data[at + 1] == 0 { return (at, at + 2) }
+        }
+        at += if wide { 2u64 } else { 1u64 }
+    }
+    (data.len, data.len)
+}
+
+/// The first value of a text field; ID3v2.4 separates several with a terminator.
+priv fn id3_first(data: [u8], from: u64, encoding: u8, big_endian: bool) -> str {
+    let (end, _) = id3_terminator(data, from, encoding)
+    id3_text(data[from..end], encoding, big_endian)
+}
+
+priv struct Id3Comment { language: str, description: str, text: str }
+
+priv struct Id3Fields {
+    comments: Vec<Id3Comment> = []
+    bpm: Option<str> = .None
+    key: Option<str> = .None
+    present: bool = false
+}
+
+priv fn id3_frame(mut fields: Id3Fields, id: str, body: [u8]) {
+    if body.len < 1 || body[0] > 3 { return }
+    let encoding = body[0]
+    if id == "COMM" || id == "COM" {
+        if body.len < 4 { return }
+        let big = body.len >= 6 && body[4] == 0xfe && body[5] == 0xff
+        let (end, after) = id3_terminator(body, 4, encoding)
+        let language = id3_latin1(body[1..4])
+        let description = id3_text(body[4..end], encoding, big)
+        let text = id3_first(body, after, encoding, big)
+        // A later comment with the same language and description replaces the earlier one.
+        let kept: Vec<Id3Comment> = []
+        for comment in fields.comments {
+            if comment.language != language || comment.description != description {
+                kept.push(Id3Comment { language: comment.language.clone(),
+                    description: comment.description.clone(), text: comment.text.clone() })
+            }
+        }
+        kept.push(Id3Comment { language: move language, description: move description, text: move text })
+        fields.comments = move kept
+        return
+    }
+    if id == "TXXX" || id == "TXX" {
+        let big = body.len >= 3 && body[1] == 0xfe && body[2] == 0xff
+        let (end, after) = id3_terminator(body, 1, encoding)
+        let description = id3_text(body[1..end], encoding, big)
+        let value = id3_first(body, after, encoding, big)
+        if std.text.eq_ignore_ascii_case(description, "TBPM") { fields.bpm = .Some(value.clone()) }
+        if std.text.eq_ignore_ascii_case(description, "TKEY") { fields.key = .Some(value.clone()) }
+        return
+    }
+    if id == "TBPM" || id == "TBP" { fields.bpm = .Some(id3_first(body, 1, encoding, false)) }
+    if id == "TKEY" || id == "TKE" { fields.key = .Some(id3_first(body, 1, encoding, false)) }
+}
+
+/// Adds the frames of the ID3v2 tag at `at`, merging with the tags read before it.
+priv fn read_id3v2(data: [u8], at: u64, mut fields: Id3Fields) {
+    if at + 10 > data.len || !at_is(data, at, "ID3") { return }
+    let version = data[at + 3]
+    if version < 2 || version > 4 { return }
+    let flags = data[at + 5]
+    let size = std.num.min(id3_size(data, at + 6), data.len - at - 10)
+    let raw = data[(at + 10)..(at + 10 + size)]
+    // Versions before 2.4 unsynchronize the whole tag, 2.4 each frame.
+    let whole = version < 4 && (flags & 0x80) != 0
+    let decoded = if whole { deunsynchronize(raw) } else { raw.to_vec() }
+    let tag = decoded[..]
+    fields.present = true
+    let pos = 0u64
+    if version > 2 && (flags & 0x40) != 0 && tag.len >= 4 {
+        pos = if version == 4 { id3_size(tag, 0) } else { be32(tag, 0) + 4 }
+    }
+    let header = if version == 2 { 6u64 } else { 10u64 }
+    while pos + header <= tag.len && tag[pos] != 0 {
+        let id_size = if version == 2 { 3u64 } else { 4u64 }
+        let id = std.text.from_utf8_lossy(tag[pos..(pos + id_size)])
+        let length = if version == 2 { (tag[pos + 3].to_u64() << 16) | be16(tag, pos + 4) }
+            else if version == 4 { id3_size(tag, pos + 4) } else { be32(tag, pos + 4) }
+        if length > tag.len - pos - header { return }
+        let format = if version == 2 { 0u8 } else { tag[pos + 9] }
+        let body = tag[(pos + header)..(pos + header + length)]
+        pos += header + length
+        // Compressed and encrypted frames are not text this reader needs.
+        if (version == 3 && (format & 0xc0) != 0) || (version == 4 && (format & 0x0c) != 0) { continue }
+        let skip = if (version == 3 && (format & 0x20) != 0) || (version == 4 && (format & 0x40) != 0) { 1u64 } else { 0u64 }
+        if version == 4 && (format & 0x01) != 0 { skip += 4 }
+        if skip > body.len { continue }
+        if version == 4 && ((format & 0x02) != 0 || (flags & 0x80) != 0) {
+            let plain = deunsynchronize(body[skip..])
+            id3_frame(mut fields, id, plain[..])
+        } else {
+            id3_frame(mut fields, id, body[skip..])
+        }
+    }
+}
+
+priv fn apply_id3(mut tags: LibraryTags, fields: Id3Fields) {
+    if fields.comments.len() > 0 { tags.comment = .Some(fields.comments[0].text.clone()) }
+    tags.integer_bpm = fields.bpm.clone()
+    tags.key = fields.key.clone()
+}
+
+priv fn id3v1_at(data: [u8]) -> Option<u64> {
+    if data.len >= 128 && at_is(data, data.len - 128, "TAG") { .Some(data.len - 128) } else { .None }
+}
+
+priv fn apply_id3v1(mut tags: LibraryTags, data: [u8]) {
+    let .Some(at) = id3v1_at(data) else { return }
+    let start = at + 97
+    let end = if data[at + 125] == 0 && data[at + 126] != 0 { at + 126 } else { at + 127 }
+    let stop = start
+    while stop < end && data[stop] != 0 { stop += 1 }
+    if stop > start { tags.comment = .Some(id3_latin1(data[start..stop])) }
+}
+
+// APE, used by WavPack, Monkey's Audio and Musepack
+
+/// lofty maps only `Comment` of the fields read here; an APE tag gives no tempo or key.
+priv fn ape_tags(data: [u8]) -> LibraryTags {
+    let tags = LibraryTags { measured: false }
+    let end = data.len
+    if id3v1_at(data) is .Some(at) { end = at }
+    if end < 32 || !at_is(data, end - 32, "APETAGEX") { return move tags }
+    let size = le32(data, end - 20)
+    if size < 32 || size > end { return move tags }
+    let at = end - size
+    for _ in 0..le32(data, end - 16) {
+        if at + 8 >= end - 32 { break }
+        let length = le32(data, at)
+        let name = at + 8
+        let stop = name
+        while stop < end - 32 && data[stop] != 0 { stop += 1 }
+        let value = stop + 1
+        if value > end - 32 || length > end - 32 - value { break }
+        if std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(data[name..stop]), "Comment") {
+            set_once(mut tags.comment, std.text.from_utf8_lossy(data[value..(value + length)]))
+        }
+        at = value + length
+    }
+    move tags
+}
+
+// MPEG audio
+
+@derive(Copy)
+priv struct MpegFrame {
+    version: u64
+    layer: u64
+    sample_rate: u64
+    bitrate: u64
+    samples: u64
+    length: u64
+    data_start: u64
+}
+
+priv fn mpeg_frame(data: [u8], at: u64) -> Option<MpegFrame> {
+    if at + 4 > data.len { return .None }
+    let header = be32(data, at)
+    // 0 is MPEG 1, 1 is MPEG 2 and 2 is MPEG 2.5.
+    let version = match (header >> 19) & 3 { 0 => 2u64, 2 => 1u64, 3 => 0u64, _ => return .None }
+    let layer = match (header >> 17) & 3 { 1 => 3u64, 2 => 2u64, 3 => 1u64, _ => return .None }
+    let index = (header >> 12) & 15
+    if index == 0 || index == 15 { return .None }
+    let table = if version == 0 {
+        if layer == 1 { "0 32 64 96 128 160 192 224 256 288 320 352 384 416 448" }
+        else if layer == 2 { "0 32 48 56 64 80 96 112 128 160 192 224 256 320 384" }
+        else { "0 32 40 48 56 64 80 96 112 128 160 192 224 256 320" }
+    } else if layer == 1 { "0 32 48 56 64 80 96 112 128 144 160 176 192 224 256" }
+    else { "0 8 16 24 32 40 48 56 64 80 96 112 128 144 160" }
+    let bitrate = try { std.num.parse_u64(table.split(" ")[index])? } catch { std.Malformed | std.Overflow => return .None }
+    let rate_index = (header >> 10) & 3
+    if rate_index == 3 { return .None }
+    let base: u64 = if rate_index == 0 { 44100 } else if rate_index == 1 { 48000 } else { 32000 }
+    let sample_rate = base >> version
+    let padding: u64 = if ((header >> 9) & 1) == 0 { 0 } else if layer == 1 { 4 } else { 1 }
+    let mono = ((header >> 6) & 3) == 3
+    let side: u64 = if version == 0 { if mono { 17 } else { 32 } } else { if mono { 9 } else { 17 } }
+    let samples: u64 = if layer == 1 { 384 } else if layer == 2 || version == 0 { 1152 } else { 576 }
+    .Some(MpegFrame { version, layer, sample_rate, bitrate, samples,
+        length: samples * bitrate * 125 / sample_rate + padding, data_start: side + 4 })
+}
+
+/// The first frame whose successor has the same version, layer and sample rate.
+priv fn first_mpeg_frame(data: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at + 4 <= data.len {
+        if data[at] == 0xff && (data[at + 1] >> 5) == 7 {
+            if mpeg_frame(data, at) is .Some(frame) {
+                let next = at + std.num.max(frame.length, 4u64)
+                if next + 4 > data.len { return .None }
+                if (be32(data, at) & 0xfffe0c00) == (be32(data, next) & 0xfffe0c00) { return .Some(at) }
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Where the audio ends: before any ID3v1, Lyrics3 and APE tags.
+priv fn mpeg_audio_end(data: [u8]) -> u64 {
+    let end = data.len
+    if id3v1_at(data) is .Some(at) { end = at }
+    if end >= 15 && at_is(data, end - 9, "LYRICS200") {
+        let size = try { std.num.parse_u64(std.text.from_utf8_lossy(data[(end - 15)..(end - 9)]))? } catch {
+            std.Malformed | std.Overflow => 0u64
+        }
+        if size > 0 && size + 15 <= end { end -= size + 15 }
+    }
+    if end >= 32 && at_is(data, end - 32, "APETAGEX") {
+        let size = le32(data, end - 20)
+        let header: u64 = if (le32(data, end - 12) & 0x80000000) != 0 { 32 } else { 0 }
+        if size + header <= end { end -= size + header }
+    }
+    end
+}
+
+priv fn last_mpeg_frame(data: [u8], end: u64, first: MpegFrame) -> Option<(u64, u64)> {
+    let pos = end
+    while pos > 0 {
+        let bound = std.num.min(pos, 1024)
+        let low = pos - bound
+        let found: Option<u64> = .None
+        let at = pos
+        while at > low && found.is_none() {
+            at -= 1
+            if at + 1 < pos && data[at] == 0xff && (data[at + 1] >> 5) == 7 && at + 4 <= pos
+                && mpeg_frame(data, at).is_some() {
+                found = .Some(at)
+            }
+        }
+        if found is .Some(hit) {
+            pos = hit
+            if mpeg_frame(data, hit) is .Some(frame)
+                && frame.version == first.version && frame.layer == first.layer && frame.sample_rate == first.sample_rate {
+                return .Some((hit, frame.length))
+            }
+        } else {
+            pos = low
+        }
+    }
+    .None
+}
+
+priv fn mpeg_properties(data: [u8], start: u64, mut tags: LibraryTags) {
+    let .Some(at) = first_mpeg_frame(data, start) else { return }
+    let .Some(first) = mpeg_frame(data, at) else { return }
+    let vbr = at + first.data_start
+    let frames = 0u64
+    let size = 0u64
+    if vbr + 32 <= data.len {
+        if (at_is(data, vbr, "Xing") || at_is(data, vbr, "Info")) && (data[vbr + 7] & 3) == 3 {
+            frames = be32(data, vbr + 8)
+            size = be32(data, vbr + 12)
+        } else if at_is(data, vbr, "VBRI") {
+            size = be32(data, vbr + 10)
+            frames = be32(data, vbr + 14)
+        }
+    }
+    if frames > 0 && size > 0 {
+        let length = rounded(first.samples * 1000 * frames, first.sample_rate)
+        if length == 0 { return }
+        tags.duration_ms = length
+        tags.bitrate = narrow((size * 8 / length))
+        return
+    }
+    tags.bitrate = narrow(first.bitrate)
+    let .Some((last, length)) = last_mpeg_frame(data, mpeg_audio_end(data), first) else {
+        // Lofty knows a variable stream's bitrate only once it has found the last frame.
+        if !at_is(data, vbr, "Info") { tags.bitrate = narrow(0) }
+        return
+    }
+    if last + length < at { return }
+    tags.duration_ms = rounded((last + length - at) * 8, first.bitrate)
+}
+
+priv fn mpeg_tags(data: [u8]) -> Option<LibraryTags> {
+    let fields = Id3Fields {}
+    let at = 0u64
+    while at + 10 <= data.len && at_is(data, at, "ID3") {
+        read_id3v2(data, at, mut fields)
+        at += 10 + id3_size(data, at + 6) + (if (data[at + 5] & 0x10) != 0 { 10u64 } else { 0u64 })
+    }
+    let tags = LibraryTags {}
+    if fields.present { apply_id3(mut tags, fields) } else { apply_id3v1(mut tags, data) }
+    mpeg_properties(data, std.num.min(at, data.len), mut tags)
+    .Some(move tags)
+}
+
+// AAC in ADTS frames
+
+@derive(Copy)
+priv struct AdtsFrame { length: u64, bitrate: u64 }
+
+priv fn adts_frame(data: [u8], at: u64) -> Option<AdtsFrame> {
+    if at + 7 > data.len || data[at] != 0xff || (data[at + 1] & 0xf6) != 0xf0 { return .None }
+    let rate = match (data[at + 2] >> 2) & 15 {
+        0 => 96000u64, 1 => 88200, 2 => 64000, 3 => 48000, 4 => 44100, 5 => 32000, 6 => 24000, 7 => 22050,
+        8 => 16000, 9 => 12000, 10 => 11025, 11 => 8000, 12 => 7350, _ => return .None,
+    }
+    let length = ((data[at + 3] & 3).to_u64() << 11) | (data[at + 4].to_u64() << 3) | (data[at + 5].to_u64() >> 5)
+    let header: u64 = if (data[at + 1] & 1) == 0 { 9 } else { 7 }
+    if length < header { return .None }
+    .Some(AdtsFrame { length, bitrate: length * rate / 1024 * 8 / 1024 })
+}
+
+priv fn next_adts(data: [u8], from: u64) -> Option<(u64, AdtsFrame)> {
+    let at = from
+    while at + 7 <= data.len {
+        if adts_frame(data, at) is .Some(frame) {
+            let next = at + frame.length
+            if next + 4 > data.len { return .None }
+            if (be32(data, at) & 0xffffffe0) == (be32(data, next) & 0xffffffe0) { return .Some((at, frame)) }
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn aac_tags(data: [u8]) -> Option<LibraryTags> {
+    let fields = Id3Fields {}
+    let at = 0u64
+    let audio = data.len
+    while at + 10 <= data.len && at_is(data, at, "ID3") {
+        read_id3v2(data, at, mut fields)
+        let footer: u64 = if (data[at + 5] & 0x10) != 0 { 10 } else { 0 }
+        let size = id3_size(data, at + 6)
+        audio -= std.num.min(audio, size + footer)
+        at += 10 + size + footer
+    }
+    let tags = LibraryTags {}
+    if fields.present { apply_id3(mut tags, fields) } else { apply_id3v1(mut tags, data) }
+    if id3v1_at(data).is_some() { audio -= std.num.min(audio, 128) }
+    let total = 0u64
+    let count = 0u64
+    let pos = std.num.min(at, data.len)
+    while next_adts(data, pos) is .Some((found, frame)) {
+        total += frame.bitrate
+        count += 1
+        pos = found + frame.length
+    }
+    if count > 0 && total / count > 0 {
+        tags.bitrate = narrow((total / count))
+        tags.duration_ms = audio * 8 / (total / count)
+    }
+    .Some(move tags)
+}
+
+// Vorbis comments, in FLAC and Ogg
+
+priv fn vorbis_comments(block: [u8], mut tags: LibraryTags) {
+    if block.len < 8 { return }
+    let at = 4 + le32(block, 0)
+    if at + 4 > block.len { return }
+    let count = le32(block, at)
+    at += 4
+    for _ in 0..count {
+        if at + 4 > block.len { return }
+        let size = le32(block, at)
+        at += 4
+        if size > block.len - at { return }
+        let entry = block[at..(at + size)]
+        at += size
+        let equals = 0u64
+        while equals < entry.len && entry[equals] != 61 { equals += 1 }
+        if equals == entry.len { continue }
+        let name = std.text.from_utf8_lossy(entry[0..equals])
+        let value = std.text.from_utf8_lossy(entry[(equals + 1)..])
+        if std.text.eq_ignore_ascii_case(name, "COMMENT") { set_once(mut tags.comment, value) }
+        if std.text.eq_ignore_ascii_case(name, "BPM") { set_once(mut tags.bpm, value) }
+        if std.text.eq_ignore_ascii_case(name, "INITIALKEY") || std.text.eq_ignore_ascii_case(name, "KEY") {
+            set_once(mut tags.key, value)
+        }
+    }
+}
+
+priv fn flac_tags(data: [u8], start: u64) -> Option<LibraryTags> {
+    let tags = LibraryTags {}
+    let at = start + 4
+    let info = 0u64
+    let commented = false
+    loop {
+        if at + 4 > data.len { return .None }
+        let kind = data[at] & 0x7f
+        let last = (data[at] & 0x80) != 0
+        let size = (data[at + 1].to_u64() << 16) | be16(data, at + 2)
+        if size > data.len - at - 4 { return .None }
+        if kind == 0 && size >= 34 { info = at + 4 }
+        if kind == 4 {
+            commented = true
+            vorbis_comments(data[(at + 4)..(at + 4 + size)], mut tags)
+        }
+        at += 4 + size
+        if last { break }
+    }
+    if info == 0 { return .None }
+    if !commented && start > 0 {
+        let fields = Id3Fields {}
+        read_id3v2(data, 0, mut fields)
+        apply_id3(mut tags, fields)
+    }
+    let packed = be32(data, info + 10)
+    let sample_rate = packed >> 12
+    let samples = ((packed & 0xf) << 32) | be32(data, info + 14)
+    if sample_rate > 0 && samples > 0 {
+        let length = samples * 1000 / sample_rate
+        tags.duration_ms = length
+        if length > 0 && data.len > at { tags.bitrate = narrow(((data.len - at) * 8 / length)) }
+    }
+    .Some(move tags)
+}
+
+/// The first two packets of the first stream, which identify it and carry its comments.
+priv fn ogg_headers(data: [u8]) -> Vec<Vec<u8>> {
+    let packets: Vec<Vec<u8>> = []
+    let packet: Vec<u8> = []
+    let at = 0u64
+    while at + 27 <= data.len && at_is(data, at, "OggS") && packets.len() < 2 {
+        let segments = data[at + 26].to_u64()
+        let body = at + 27 + segments
+        if body > data.len { break }
+        for i in 0..segments {
+            let size = data[at + 27 + i].to_u64()
+            if body + size > data.len { return move packets }
+            for i in body..(body + size) { packet.push(data[i]) }
+            body += size
+            if size < 255 && packets.len() < 2 {
+                packets.push(std.mem.take(mut packet))
+            }
+        }
+        at = body
+    }
+    move packets
+}
+
+priv fn last_ogg_granule(data: [u8]) -> Option<u64> {
+    if data.len < 27 { return .None }
+    let at = data.len - 26
+    while at > 0 {
+        at -= 1
+        if at_is(data, at, "OggS") && data[at + 4] == 0 { return .Some(le64(data, at + 6)) }
+    }
+    .None
+}
+
+priv fn ogg_tags(data: [u8]) -> Option<LibraryTags> {
+    let packets = ogg_headers(data)
+    if packets.len() < 2 { return .None }
+    let id = packets[0][..]
+    let comments = packets[1][..]
+    let tags = LibraryTags {}
+    let first = le64(data, 6)
+    let .Some(last) = last_ogg_granule(data) else { return .None }
+    let total = if last > first { last - first } else { 0u64 }
+    if at_is(id, 1, "vorbis") && id.len >= 28 && comments.len >= 7 {
+        vorbis_comments(comments[7..], mut tags)
+        let sample_rate = le32(id, 12)
+        if sample_rate > 0 && total > 0 { tags.duration_ms = rounded(total * 1000, sample_rate) }
+        let nominal = le32(id, 20)
+        if nominal < 0x80000000 { tags.bitrate = narrow((nominal / 1000)) }
+    } else if at_is(id, 0, "OpusHead") && id.len >= 19 && comments.len >= 8 {
+        vorbis_comments(comments[8..], mut tags)
+        let skip = id[10].to_u64() | (id[11].to_u64() << 8)
+        if total > skip {
+            let length = rounded((total - skip) * 1000, 48000)
+            tags.duration_ms = length
+            let header = id.len + comments.len
+            if length > 0 && data.len > header { tags.bitrate = narrow(((data.len - header) * 8 / length)) }
+        }
+    } else if at_is(id, 0, "Speex   ") && id.len >= 80 {
+        vorbis_comments(comments, mut tags)
+        let sample_rate = le32(id, 36)
+        let length = 1000u64
+        if sample_rate > 0 && total > 0 {
+            length = rounded(total * 1000, sample_rate)
+            tags.duration_ms = length
+        }
+        let nominal = le32(id, 52)
+        if length == 0 { return .Some(move tags) }
+        if nominal > 0 && nominal < 0x80000000 {
+            tags.bitrate = narrow((nominal / 1000))
+        } else {
+            let header = id.len + comments.len
+            if data.len > header { tags.bitrate = narrow(rounded((data.len - header) * 8, length)) }
+        }
+    } else {
+        return .None
+    }
+    .Some(move tags)
+}
+
+// RIFF and AIFF
+
+priv fn wav_tags(data: [u8]) -> Option<LibraryTags> {
+    let tags = LibraryTags {}
+    let fields = Id3Fields {}
+    let info_comment: Option<str> = .None
+    let format = 0u64
+    let samples = 0u64
+    let stream = 0u64
+    let at = 12u64
+    while at + 8 <= data.len {
+        let size = le32(data, at + 4)
+        let body = at + 8
+        let present = std.num.min(size, data.len - body)
+        if at_is(data, at, "fmt ") && present >= 16 && format == 0 { format = body }
+        if at_is(data, at, "fact") && present >= 4 && samples == 0 { samples = le32(data, body) }
+        if at_is(data, at, "data") && stream == 0 { stream = size }
+        if at_is(data, at, "ID3 ") || at_is(data, at, "id3 ") { read_id3v2(data, body, mut fields) }
+        if at_is(data, at, "LIST") && present >= 4 && at_is(data, body, "INFO") {
+            let item = body + 4
+            while item + 8 <= body + present {
+                let length = std.num.min(le32(data, item + 4), body + present - item - 8)
+                if at_is(data, item, "ICMT") {
+                    let end = item + 8
+                    while end < item + 8 + length && data[end] != 0 { end += 1 }
+                    info_comment = .Some(std.text.from_utf8_lossy(data[(item + 8)..end]))
+                }
+                item += 8 + length + length % 2
+            }
+        }
+        at = body + size + size % 2
+    }
+    if fields.present { apply_id3(mut tags, fields) } else { tags.comment = info_comment.clone() }
+    if format == 0 || stream == 0 { return .None }
+    let kind = data[format].to_u64() | (data[format + 1].to_u64() << 8)
+    let channels = data[format + 2].to_u64() | (data[format + 3].to_u64() << 8)
+    let sample_rate = le32(data, format + 4)
+    let byte_rate = le32(data, format + 8)
+    let bits = data[format + 14].to_u64() | (data[format + 15].to_u64() << 8)
+    // WAVE_FORMAT_EXTENSIBLE names the encoding in its sub-format.
+    if kind == 0xfffe && format + 26 <= data.len { kind = data[format + 24].to_u64() | (data[format + 25].to_u64() << 8) }
+    if channels == 0 { return .None }
+    let pcm = kind == 1 || kind == 3
+    if bits >= 8 && (samples == 0 || pcm) { samples = stream / (channels * (bits / 8)) }
+    if byte_rate > 0 { tags.bitrate = narrow(rounded(byte_rate * 8, 1000)) }
+    if sample_rate > 0 && samples > 0 {
+        let length = rounded(samples * 1000, sample_rate)
+        tags.duration_ms = length
+        if byte_rate == 0 && length > 0 { tags.bitrate = narrow(rounded(stream * 8, length)) }
+    } else if byte_rate > 0 {
+        tags.duration_ms = rounded(stream * 1000, byte_rate)
+    }
+    .Some(move tags)
+}
+
+/// An AIFF 80-bit extended sample rate, rounded to whole hertz.
+priv fn extended_rate(data: [u8], at: u64) -> u64 {
+    let exponent = (be16(data, at) & 0x7fff)
+    if exponent < 16383 || exponent > 16383 + 62 { return 0 }
+    let mantissa = be64(data, at + 2)
+    let shift = 63 - (exponent - 16383)
+    (mantissa >> shift) + ((mantissa >> (shift - 1)) & 1)
+}
+
+priv fn aiff_tags(data: [u8]) -> Option<LibraryTags> {
+    let tags = LibraryTags {}
+    let fields = Id3Fields {}
+    let annotation: Option<str> = .None
+    let frames = 0u64
+    let sample_rate = 0u64
+    let stream = 0u64
+    let at = 12u64
+    while at + 8 <= data.len {
+        let size = be32(data, at + 4)
+        let body = at + 8
+        let present = std.num.min(size, data.len - body)
+        if at_is(data, at, "COMM") && present >= 18 && sample_rate == 0 {
+            frames = be32(data, body + 2)
+            sample_rate = extended_rate(data, body + 8)
+        }
+        if at_is(data, at, "SSND") { stream = size }
+        if at_is(data, at, "ID3 ") || at_is(data, at, "id3 ") { read_id3v2(data, body, mut fields) }
+        if at_is(data, at, "ANNO") {
+            let end = body
+            while end < body + present && data[end] != 0 { end += 1 }
+            set_once(mut annotation, std.text.from_utf8_lossy(data[body..end]))
+        }
+        if at_is(data, at, "COMT") && present >= 10 && be16(data, body) > 0 {
+            let length = std.num.min(be16(data, body + 8), present - 10)
+            set_once(mut annotation, std.text.from_utf8_lossy(data[(body + 10)..(body + 10 + length)]))
+        }
+        at = body + size + size % 2
+    }
+    if fields.present { apply_id3(mut tags, fields) } else { tags.comment = annotation.clone() }
+    if sample_rate == 0 || stream == 0 { return .None }
+    if frames > 0 {
+        let length = frames.to_f64() * 1000.0 / sample_rate.to_f64()
+        tags.duration_ms = frames * 1000 / sample_rate
+        tags.bitrate = narrow((stream.to_f64() * 8.0 / length + 0.5).to_u64())
+    }
+    .Some(move tags)
+}
+
+// MP4
+
+@derive(Copy)
+priv struct Atom { body: u64, end: u64 }
+
+/// The child atoms named `name` between `from` and `to`.
+priv fn atoms(data: [u8], from: u64, to: u64, name: str) -> Vec<Atom> {
+    let found: Vec<Atom> = []
+    let at = from
+    while at + 8 <= to {
+        let size = be32(data, at)
+        let header = 8u64
+        if size == 1 && at + 16 <= to {
+            size = be64(data, at + 8)
+            header = 16
+        } else if size == 0 {
+            size = to - at
+        }
+        if size < header || size > to - at { break }
+        if at_is(data, at + 4, name) { found.push(Atom { body: at + header, end: at + size }) }
+        at += size
+    }
+    move found
+}
+
+priv fn atom(data: [u8], from: u64, to: u64, name: str) -> Option<Atom> {
+    let found = atoms(data, from, to, name)
+    if found.is_empty() { return .None }
+    .Some(Atom { body: found[0].body, end: found[0].end })
+}
+
+/// The average bitrate an `esds` descriptor declares, in bits per second.
+priv fn esds_bitrate(data: [u8], from: u64, to: u64) -> u64 {
+    // Version and flags, then nested descriptors with variable-length sizes.
+    let at = from + 4
+    while at < to {
+        let tag = data[at]
+        at += 1
+        while at < to && (data[at] & 0x80) != 0 { at += 1 }
+        at += 1
+        if tag == 3 {
+            at += 3
+        } else if tag == 4 {
+            return if at + 13 <= to { be32(data, at + 9) } else { 0u64 }
+        } else {
+            break
+        }
+    }
+    0
+}
+
+/// The bitrate and duration lofty takes from the sample description.
+priv fn sample_bitrate(data: [u8], stsd: Atom) -> u64 {
+    if stsd.body + 8 > stsd.end { return 0 }
+    let at = stsd.body + 8
+    while at + 36 <= stsd.end {
+        let size = be32(data, at)
+        if size < 36 || size > stsd.end - at { break }
+        let end = at + size
+        let version = be16(data, at + 16)
+        let children = at + 36
+        if version == 1 { children += 16 }
+        if version == 2 && at + 40 <= end { children += 36 + be32(data, at + 36) }
+        if at_is(data, at + 4, "mp4a") {
+            if atom(data, children, end, "esds") is .Some(esds) { return esds_bitrate(data, esds.body, esds.end) / 1000 }
+            return 0
+        }
+        if at_is(data, at + 4, "alac") {
+            if atom(data, children, end, "alac") is .Some(config) && config.body + 24 <= config.end {
+                return be32(data, config.body + 20) / 1000
+            }
+            return 0
+        }
+        at = end
+    }
+    0
+}
+
+priv fn ilst_value(data: [u8], item: Atom) -> Option<str> {
+    let .Some(value) = atom(data, item.body, item.end, "data") else { return .None }
+    if value.body + 8 > value.end { return .None }
+    // Only text is taken: an integer `tmpo` leaves the tempo unset, as lofty does.
+    let kind = be32(data, value.body) & 0xffffff
+    if kind != 1 { return .None }
+    .Some(std.text.from_utf8_lossy(data[(value.body + 8)..value.end]))
+}
+
+priv fn read_ilst(data: [u8], list: Atom, mut tags: LibraryTags) {
+    let at = list.body
+    while at + 8 <= list.end {
+        let size = be32(data, at)
+        if size < 8 || size > list.end - at { return }
+        let item = Atom { body: at + 8, end: at + size }
+        if data[at + 4] == 0xa9 && at_is(data, at + 5, "cmt") {
+            if ilst_value(data, item) is .Some(value) { set_once(mut tags.comment, value) }
+        } else if at_is(data, at + 4, "tmpo") {
+            if ilst_value(data, item) is .Some(value) { set_once(mut tags.integer_bpm, value) }
+        } else if at_is(data, at + 4, "----") {
+            if atom(data, item.body, item.end, "name") is .Some(name) && name.body + 4 <= name.end {
+                let label = std.text.from_utf8_lossy(data[(name.body + 4)..name.end])
+                if ilst_value(data, item) is .Some(value) {
+                    if label == "BPM" { set_once(mut tags.bpm, value) }
+                    if label == "initialkey" { set_once(mut tags.key, value) }
+                }
+            }
+        }
+        at += size
+    }
+}
+
+priv fn mp4_tags(data: [u8]) -> Option<LibraryTags> {
+    let .Some(movie) = atom(data, 0, data.len, "moov") else { return .None }
+    let tags = LibraryTags {}
+    if atom(data, movie.body, movie.end, "udta") is .Some(user)
+        && atom(data, user.body, user.end, "meta") is .Some(meta) && meta.body + 4 <= meta.end
+        && atom(data, meta.body + 4, meta.end, "ilst") is .Some(list) {
+        read_ilst(data, list, mut tags)
+    }
+    for track in atoms(data, movie.body, movie.end, "trak") {
+        let .Some(media) = atom(data, track.body, track.end, "mdia") else { continue }
+        let .Some(handler) = atom(data, media.body, media.end, "hdlr") else { continue }
+        if !at_is(data, handler.body + 8, "soun") { continue }
+        let .Some(header) = atom(data, media.body, media.end, "mdhd") else { return .None }
+        let wide = header.body < header.end && data[header.body] == 1
+        if header.body + (if wide { 32u64 } else { 20u64 }) > header.end { return .None }
+        let timescale = be32(data, header.body + (if wide { 20u64 } else { 12u64 }))
+        let duration = if wide { be64(data, header.body + 24) } else { be32(data, header.body + 16) }
+        if timescale > 0 { tags.duration_ms = rounded(duration * 1000, timescale) }
+        let .Some(info) = atom(data, media.body, media.end, "minf") else { break }
+        let .Some(table) = atom(data, info.body, info.end, "stbl") else { break }
+        let .Some(description) = atom(data, table.body, table.end, "stsd") else { break }
+        let bitrate = sample_bitrate(data, description)
+        tags.bitrate = narrow(bitrate)
+        if duration == 0 { break }
+        let .Some(media_data) = atom(data, 0, data.len, "mdat") else { break }
+        let size = media_data.end - media_data.body
+        if atom(data, table.body, table.end, "stts") is .Some(times) && times.body + 16 <= times.end {
+            let single_unit = be32(data, times.body + 4) == 1 && be32(data, times.body + 12) == 1
+            if !single_unit { bitrate = size * 8 * timescale / duration / 1000 }
+        }
+        if bitrate == 0 && tags.duration_ms > 0 { bitrate = size * 8 / tags.duration_ms }
+        tags.bitrate = narrow(bitrate)
+        break
+    }
+    .Some(move tags)
+}

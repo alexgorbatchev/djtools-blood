@@ -120,6 +120,25 @@ pub fn extract_serato_song(path: str, tools: audio_metadata.Tools = audio_metada
         label: metadata.label.clone(), remixer: metadata.remixer.clone(), cues: markers.cues.clone(),
         loops: markers.loops.clone(), color: markers.color.clone(), is_beat_grid_locked: markers.beat_grid_locked.unwrap_or(false),
     }
+    // Duration, bitrate, comment, BPM and key are recorded as the Rust crate's tag library reads them.
+    if read_library_tags(std.sys.Fs.read(path)?.view_of(), suffix) is .Some(library) {
+        if library.measured {
+            // Seconds and nanoseconds are added apart, as the Rust crate's duration converts.
+            track.length = (library.duration_ms / 1000).to_f64()
+                + ((library.duration_ms % 1000) * 1000000).to_f64() / 1000000000.0
+            track.bitrate = library.bitrate
+        }
+        track.comment = library.comment.clone() ?? ""
+        let tempo = library.bpm.clone()
+        if tempo.is_none() { tempo = library.integer_bpm.clone() }
+        track.bpm = .None
+        if tempo is .Some(text) {
+            let value = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail invalid("invalid BPM") }
+            if !value.is_finite() || value <= 0.0 { fail invalid("invalid BPM") }
+            track.bpm = .Some(value)
+        }
+        track.key = parse_key(library.key.clone() ?? "")
+    }
     validate_song(track)?
     objects.sort_by_key(|item| item.descriptor.clone())
     audio_metadata.check_cancel(token)?

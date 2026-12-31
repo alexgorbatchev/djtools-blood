@@ -1,0 +1,75 @@
+namespace djtools
+
+/// `count` silent 128 kbps MPEG 1 Layer III frames of 417 bytes.
+priv fn fixture_mpeg(mut file: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        file.push_bytes([0xffu8, 0xfb, 0x90, 0][..])
+        for _ in 4..417 { file.push_byte(0) }
+    }
+}
+
+priv fn fixture_id3_frame(mut tag: std.bytes.Bytes, id: str, body: str) {
+    for i in 0..id.len() { tag.push_byte(id.byte(i)) }
+    tag.push_u32_be(body.len().to_u32() + 1)
+    tag.push_bytes([0u8, 0, 3][..])
+    for i in 0..body.len() { tag.push_byte(body.byte(i)) }
+}
+
+priv fn fixture_tagged_mpeg() -> std.bytes.Bytes {
+    let frames = std.bytes.Bytes.new()
+    fixture_id3_frame(mut frames, "COMM", "engiTunNORM\0 0000")
+    fixture_id3_frame(mut frames, "COMM", "eng\0later")
+    fixture_id3_frame(mut frames, "TBPM", "127.5")
+    fixture_id3_frame(mut frames, "TKEY", "F#m")
+    let file = std.bytes.Bytes.new()
+    file.push_bytes([73u8, 68, 51, 3, 0, 0, 0, 0, 0, frames.len().to_u8()][..])
+    file.push_bytes(frames.view_of())
+    fixture_mpeg(mut file, 20)
+    move file
+}
+
+test "Serato extraction records duration, bitrate, comment, BPM and key as the Rust crate does" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("djtools-tag-library")?
+        defer std.r#test.TempDir.close(move temp)?
+        let track = std.path.join(temp.path(), "tagged.mp3")
+        std.sys.Fs.write_atomic(track, fixture_tagged_mpeg().view_of())?
+        let song = extract_serato_song(track)?.song.clone()
+        // The first comment wins even when it has a description.
+        assert song.comment == " 0000"
+        assert song.length == 0.521
+        assert song.bitrate == 128
+        assert song.bpm == .Some(127.5)
+        assert song.key == parse_key("F#m")
+    }
+}
+
+test "the tag library fields come from the primary tag of each format" {
+    // An ID3v1 comment counts only without an ID3v2 tag.
+    let file = std.bytes.Bytes.new()
+    fixture_mpeg(mut file, 3)
+    for byte in std.bytes.of_str("TAG") { file.push_byte(byte) }
+    for _ in 3..97 { file.push_byte(0) }
+    for byte in std.bytes.of_str("from v1") { file.push_byte(byte) }
+    for _ in 104..128 { file.push_byte(0) }
+    let tags = read_library_tags(file.view_of(), "mp3") ?? LibraryTags {}
+    assert tags.comment == .Some("from v1")
+    assert tags.duration_ms == 78 && tags.bitrate == 128
+    let tagged = fixture_tagged_mpeg()
+    tagged.push_bytes(file.view_of()[(file.len() - 128)..])
+    let primary = read_library_tags(tagged.view_of(), "mp3") ?? LibraryTags {}
+    assert primary.comment == .Some(" 0000")
+
+    // Vorbis comments record COMMENT and BPM, not DESCRIPTION or TBPM.
+    let block = std.bytes.Bytes.new()
+    block.push_u32_le(0)
+    block.push_u32_le(4)
+    for entry in ["DESCRIPTION=no", "TBPM=1", "comment=yes", "Key=8A"] {
+        block.push_u32_le(entry.len().to_u32())
+        for byte in std.bytes.of_str(entry) { block.push_byte(byte) }
+    }
+    let vorbis = LibraryTags {}
+    vorbis_comments(block.view_of(), mut vorbis)
+    assert vorbis.comment == .Some("yes") && vorbis.key == .Some("8A")
+    assert vorbis.bpm.is_none()
+}
