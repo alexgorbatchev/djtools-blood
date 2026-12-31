@@ -162,3 +162,20 @@ priv fn fixture_silent_wav(header: [u8], frames: [u8]) -> std.bytes.Bytes {
     if padding != 0 { output.push_byte(0) }
     move output
 }
+
+test "Serato extraction explains an FFprobe failure that prints nothing" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("djtools-silent-probe-")?
+        defer std.r#test.TempDir.close(move root)?
+        let track = std.path.join(root.path(), "unreadable.flac")
+        std.sys.write_text(track, "fLaC")?
+        let message = try {
+            let _ = extract_serato_song(track, audio_metadata.Tools { ffprobe: "false" })?
+            ""
+        } catch {
+            audio_metadata.Error.Tool { message } => message,
+            _ => ?,
+        }
+        assert message == "FFprobe could not read the audio file"
+    }
+}

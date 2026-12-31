@@ -99,7 +99,11 @@ pub fn extract_serato_song(path: str, tools: audio_metadata.Tools = audio_metada
     let suffix = std.text.lower(extension)
     if !serato_audio_type(suffix) { fail invalid("unsupported local Serato audio type") }
     let objects = read_serato_geobs(path, info.len)?
-    let metadata = audio_metadata.inspect(tools, path, token)?
+    let metadata = try { audio_metadata.inspect(tools, path, token)? } catch {
+        audio_metadata.Error.Tool { message } if message.trim().is_empty() =>
+            fail audio_metadata.Error.Tool { message: "FFprobe could not read the audio file" },
+        _ => ?,
+    }
     let markers = SeratoMarkers {}
     let legacy: Option<SeratoMarkers> = .None
     for object in objects {
