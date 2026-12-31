@@ -97,10 +97,7 @@ pub fn extract_serato_song(path: str, tools: audio_metadata.Tools = audio_metada
     if info.kind != .File { fail invalid("expected regular local Serato audio file") }
     let (title, extension) = serato_basename(path)
     let suffix = std.text.lower(extension)
-    if !(suffix == "mp3" || suffix == "wav" || suffix == "wave" || suffix == "aiff" || suffix == "aif"
-        || suffix == "flac" || suffix == "ogg" || suffix == "opus" || suffix == "m4a" || suffix == "aac") {
-        fail invalid("unsupported local Serato audio type")
-    }
+    if !serato_audio_type(suffix) { fail invalid("unsupported local Serato audio type") }
     let objects = read_serato_geobs(path, info.len)?
     let metadata = audio_metadata.inspect(tools, path, token)?
     let markers = SeratoMarkers {}
@@ -127,6 +124,16 @@ pub fn extract_serato_song(path: str, tools: audio_metadata.Tools = audio_metada
     objects.sort_by_key(|item| item.descriptor.clone())
     audio_metadata.check_cancel(token)?
     SeratoExtractedSong { song: move track, objects: move objects, markers: move markers }
+}
+
+/// The extensions the Rust crate's parser recognizes.
+priv fn serato_audio_type(suffix: str) -> bool {
+    match suffix {
+        "aac" | "ape" | "aiff" | "aif" | "afc" | "aifc" | "dff" | "dsf" | "mp3" | "mp2" | "mp1" | "wav" | "wave"
+            | "wv" | "opus" | "flac" | "ogg" | "mp4" | "m4a" | "m4b" | "m4p" | "m4r" | "m4v" | "3gp" | "mpc"
+            | "mp+" | "mpp" | "spx" => true,
+        _ => false,
+    }
 }
 
 priv fn serato_tag_number(tags: Map<str, str>, key: str) -> u32 {
