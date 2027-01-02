@@ -1,11 +1,11 @@
 Package {
     name: "djtools"
     version: "0.1.0"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Fs, .Process, .Random, .Env, .Clock]
     deps: [
-        Dep { name: "engine_library", source: .Git { url: "https://github.com/alexgorbatchev/engine-library-blood.git", rev: "2b8762e966ef1305a57935e2aa2e8f6fa272b483" }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
-        Dep { name: "audio_metadata", source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "a02cb64bca4758f279c8e288181dd8f72e187c66" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
+        Dep { name: "engine_library", source: .Git { url: "https://github.com/alexgorbatchev/engine-library-blood.git", rev: "38879a1ba1dd54e4cd3aad319ccf9a6d36ed14ca" }, caps: [.Fs, .Process, .Random, .Env, .Clock] },
+        Dep { name: "audio_metadata", source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "1ebf20f1e4b9fca10edbea468211f0d7e118147d" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
         Dep { name: "xml", source: .Blood },
     ]
     grants: [
